@@ -16,11 +16,17 @@ use crate::settings::{self, Settings, ViewMode};
 use crate::preview::Preview;
 use crate::thumbs::Thumbs;
 use crate::loader::{self, SizeJob};
+use crate::dirsize::DirSizes;
 use crate::history::{self, Step};
+use crate::index::{self, Index};
+use crate::keys::{Combo, Command};
 use crate::ops::{self, Atom, Clash, OpKind};
 use crate::platform::{self, Place, SidebarMsg};
 use crate::tab::{DirCache, Tab};
 use crate::{fonts, view};
+
+/// Said when something would change an archive, which is only ever read here.
+const READ_ONLY_ARCHIVE: &str = "Archives are read-only here: copy or extract the items, then change them";
 
 /// Colours for one theme. Everything the custom-painted UI uses comes from here.
 #[derive(Clone, Copy)]
@@ -139,6 +145,22 @@ pub enum Action {
     /// Opens the settings file (false) or its folder (true) outside the app.
     RevealSettings(bool),
     TogglePin(PathBuf),
+    SearchEverywhere,
+    ToggleSplit,
+    SwitchPane,
+    /// A click landed in the pane showing this tab: give it the keyboard.
+    FocusPane(usize),
+    /// Copy or move the selection into the folder shown in the other pane.
+    ToOtherPane { moving: bool },
+    PauseOp(u64),
+    ToggleTransfers,
+    /// Wait for a key press to (re)bind this command; `true` adds a second shortcut.
+    CaptureShortcut(Command, bool),
+    ClearShortcut(Command),
+    ResetShortcuts,
+    AddNetwork,
+    ConfirmNetwork,
+    RemoveNetwork(PathBuf),
     TogglePreview,
     ApplyBulkRename,
     /// Unpack the selected archives here.
@@ -156,10 +178,28 @@ pub enum Action {
 }
 
 /// A running file operation plus what to do with the history when it ends.
+/// The two-pane view: which tab the other pane shows, and which side has the keyboard.
+pub struct Pane {
+    pub other: u64,
+    pub active_on_right: bool,
+}
+
 pub struct Job {
     id: u64,
     pub run: ops::Running,
+    /// Where it is going, for the transfer window.
+    pub detail: String,
+    pub started: Instant,
+    /// Bytes per second, smoothed.
+    pub speed: f64,
+    sample: (Instant, u64),
     record: Record,
+}
+
+impl Job {
+    pub fn id(&self) -> u64 {
+        self.id
+    }
 }
 
 enum Record {
@@ -203,8 +243,10 @@ pub enum Dialog {
     Errors { title: String, lines: Vec<String> },
     /// Renaming several items from a pattern.
     BulkRename { paths: Vec<PathBuf>, names: Vec<String>, pattern: String, find: String, replace: String, focus: bool },
+    /// Typing the address of a network place to add to the sidebar.
+    AddNetwork { focus: bool },
     /// A copy or move met existing names and is waiting for a decision.
-    Clash { job: u64, names: Vec<String>, moving: bool },
+    Clash { job: u64, items: Vec<ops::ClashInfo>, choices: Vec<Option<Clash>>, moving: bool },
 }
 
 pub struct Toast {
@@ -219,11 +261,16 @@ pub struct Sidebar {
     pub drives: Vec<Place>,
     pub extra_title: &'static str,
     pub extra: Vec<Place>,
+    pub cloud: Vec<Place>,
+    /// Network shares the system has mounted.
+    pub mounted: Vec<Place>,
 }
 
 /// Rubber-band selection in progress (start point in list-content coordinates).
 pub struct Band {
     pub start: egui::Vec2,
+    /// The tab (pane) the box is being drawn in.
+    pub tab: u64,
     pub additive: bool,
 }
 
@@ -331,6 +378,24 @@ pub struct App {
     pub thumbs: Thumbs,
     pub preview: Preview,
     pub band: Option<Band>,
+    pub pane: Option<Pane>,
+    pub dir_sizes: DirSizes,
+    /// Every file name on the fixed disks, for searching the whole computer.
+    pub index: Index,
+    /// When the last scan of the disks was started.
+    index_started: Option<Instant>,
+    index_was_building: bool,
+    /// Set by the folder watcher when too much changed at once to follow one by one.
+    index_stale: Arc<AtomicBool>,
+    /// The transfer window is open.
+    pub show_transfers: bool,
+    /// The command whose shortcut is being changed (settings screen).
+    pub capturing: Option<Command>,
+    capture_adds: bool,
+    /// The user closed the transfer window; do not pop it up again for these operations.
+    transfers_dismissed: bool,
+    /// Text typed in the "add network place" dialog.
+    pub network_text: String,
     pub drag: Option<DragState>,
     /// What was last handed to the OS as a drag, to recognise it coming back.
     last_drag_out: Option<(Vec<PathBuf>, Instant)>,
@@ -356,6 +421,8 @@ pub struct App {
     wide_fonts: bool,
     last_title: String,
     hooks: Vec<Hook>,
+    /// When the last scripted click was sent, so two scripted clicks never merge into a double-click.
+    last_scripted_click: Instant,
     inject: std::collections::VecDeque<Injected>,
     pending_shot: Option<PathBuf>,
     shot: Option<Shot>,
@@ -374,6 +441,9 @@ pub fn start_folder_id() -> Id {
 pub fn bulk_id(field: u8) -> Id {
     Id::new(("blitz-bulk", field))
 }
+pub fn network_id() -> Id {
+    Id::new("blitz-network")
+}
 pub fn rename_id() -> Id {
     Id::new("blitz-rename")
 }
@@ -381,7 +451,7 @@ pub fn rename_id() -> Id {
 /// The ids of every text field in the app. Keyboard focus is only ever left
 /// on one of these; anything else is driven by shortcuts.
 pub fn is_text_id(id: Id) -> bool {
-    id == address_id() || id == search_id() || id == rename_id() || id == start_folder_id() || (0..3).any(|f| id == bulk_id(f))
+    id == address_id() || id == search_id() || id == rename_id() || id == start_folder_id() || id == network_id() || (0..3).any(|f| id == bulk_id(f))
 }
 
 /// Applies the look-and-feel settings: theme, accent colour, interface size, date style.
@@ -415,7 +485,9 @@ impl App {
         platform::scan_sidebar(side_tx.clone(), ctx.clone());
         let (notes_tx, notes_rx) = channel();
         let fs_dirty = Arc::new(AtomicBool::new(false));
-        let watch_tx = spawn_watcher(fs_dirty.clone(), ctx.clone());
+        let index = Index::new();
+        let index_stale = Arc::new(AtomicBool::new(false));
+        let watch_tx = spawn_watcher(fs_dirty.clone(), index.clone(), index_stale.clone(), ctx.clone());
 
         let selftest = opts.selftest();
         let persist = opts.persist || !(selftest || opts.fresh);
@@ -436,6 +508,7 @@ impl App {
         let past = if persist { cc.storage.and_then(|s| s.get_string(history::STORAGE_KEY)) } else { None };
         let (undo, redo) = past.map(|text| history::parse(&text)).unwrap_or_default();
         let holding = prepare_holding(selftest || opts.fresh);
+        crate::arcview::sweep_temp();
 
         apply_look(ctx, &prefs, opts.dark);
 
@@ -448,7 +521,7 @@ impl App {
         let first = Tab::new(1, start, (prefs.sort, prefs.asc), &mut cache, ctx);
         let forced_theme = opts.dark;
 
-        App {
+        let mut app = App {
             tabs: vec![first],
             active: 0,
             next_tab_id: 2,
@@ -476,6 +549,17 @@ impl App {
             thumbs: Thumbs::new(),
             preview: Preview::new(),
             band: None,
+            pane: None,
+            dir_sizes: DirSizes::new(),
+            index,
+            index_started: None,
+            index_was_building: false,
+            index_stale,
+            show_transfers: false,
+            capturing: None,
+            capture_adds: false,
+            transfers_dismissed: false,
+            network_text: String::new(),
             drag: None,
             last_drag_out: None,
             page_rows: 20,
@@ -495,11 +579,18 @@ impl App {
             wide_fonts: false,
             last_title: String::new(),
             hooks: opts.hooks,
+            last_scripted_click: Instant::now(),
             inject: Default::default(),
             pending_shot: None,
             shot: opts.screenshot.map(|path| Shot { path, settle: 0, requested: false }),
             incoming: opts.incoming,
+        };
+        // Two panes were open last time: open them again.
+        if app.settings.split {
+            app.settings.split = false;
+            app.toggle_split(ctx);
         }
+        app
     }
 
     pub fn tab(&self) -> &Tab {
@@ -660,6 +751,8 @@ impl App {
             match msg {
                 SidebarMsg::Places(p) => self.side.places = p,
                 SidebarMsg::Drives(d) => self.side.drives = d,
+                SidebarMsg::Cloud(c) => self.side.cloud = c,
+                SidebarMsg::Mounted(m) => self.side.mounted = m,
                 SidebarMsg::Extra(title, e) => {
                     self.side.extra_title = title;
                     self.side.extra = e;
@@ -684,11 +777,51 @@ impl App {
         }
         self.thumbs.poll();
 
+        // Folder sizes that finished: write them into whichever listing shows that folder.
+        // A finished scan of the disks: searches of the whole computer run again.
+        let building = matches!(self.index.status(), index::Status::Building { .. });
+        if std::mem::replace(&mut self.index_was_building, building) && !building {
+            for tab in &mut self.tabs {
+                if tab.everywhere.is_some() && tab.search.is_some() && !tab.loading {
+                    tab.refresh(ctx);
+                }
+            }
+        }
+        for (folder, size) in self.dir_sizes.poll() {
+            let (Some(parent), Some(name)) = (folder.parent(), folder.file_name()) else { continue };
+            let name = name.to_string_lossy();
+            for tab in &mut self.tabs {
+                if tab.search.is_none() && tab.path == parent {
+                    tab.set_dir_size(&name, size, hidden);
+                }
+            }
+        }
+
+        // Transfer speeds, sampled a few times a second.
+        for job in &mut self.ops {
+            let elapsed = job.sample.0.elapsed().as_secs_f64();
+            if elapsed >= 0.3 {
+                let done = job.run.progress.done_bytes.load(Ordering::Relaxed);
+                let now_speed = done.saturating_sub(job.sample.1) as f64 / elapsed;
+                job.speed = if job.speed == 0.0 { now_speed } else { job.speed * 0.6 + now_speed * 0.4 };
+                job.sample = (Instant::now(), done);
+            }
+            // Anything that takes a while gets the transfer window.
+            if job.started.elapsed() > Duration::from_millis(900) && !self.transfers_dismissed {
+                self.show_transfers = true;
+            }
+        }
+        if self.ops.is_empty() {
+            self.show_transfers = false;
+            self.transfers_dismissed = false;
+        }
+
         // An operation that met existing names is waiting for a decision.
         if self.dialog.is_none() {
             let waiting = self.ops.iter().find_map(|job| {
-                let names = job.run.question.try_recv().ok()?;
-                Some(Dialog::Clash { job: job.id, names, moving: job.run.title == "Moving" })
+                let items = job.run.question.try_recv().ok()?;
+                let choices = vec![None; items.len()];
+                Some(Dialog::Clash { job: job.id, items, choices, moving: job.run.title == "Moving" })
             });
             if waiting.is_some() {
                 self.dialog = waiting;
@@ -782,6 +915,7 @@ impl App {
                     "Copying" if n > 0 => Some(format!("Copied {}", items(done.created.len() as u64))),
                     "Moving" if n > 0 => Some(format!("Moved {}", items(done.created.len() as u64))),
                     "Extracting" if !done.created.is_empty() => Some(format!("Extracted to “{}”", done.created[0])),
+                    "Unpacking" if !done.created.is_empty() => Some(format!("Extracted {}", items(done.created.len() as u64))),
                     "Compressing" if !done.created.is_empty() => Some(format!("Created “{}”", done.created[0])),
                     "Deleting" if done.erased > 0 => Some(format!("Deleted {} for good (this drive has no undo)", items(done.erased))),
                     "Deleting" if n > 0 => Some(format!("Deleted {}  ·  Ctrl+Z can still undo this for {minutes} min", items(n))),
@@ -848,43 +982,43 @@ impl App {
         for ev in &events {
             match ev {
                 Event::Key { key, pressed: true, modifiers: m, .. } => {
-                    let (ctrl, shift, alt) = (m.command, m.shift, m.alt);
+                    let (ctrl, shift) = (m.command, m.shift);
                     if *key == Key::V {
                         self.v_down = true;
+                    }
+                    // Changing a shortcut in the settings screen: the next key press is the new one.
+                    if let Some(command) = self.capturing {
+                        if !matches!(key, Key::Escape) {
+                            let combo = Combo::from_press(*key, *m);
+                            let mut combos = self.settings.keys.combos(command).to_vec();
+                            if self.capture_adds {
+                                combos.retain(|c| *c != combo);
+                                combos.push(combo);
+                            } else {
+                                combos = vec![combo];
+                            }
+                            self.settings.keys.set(command, combos);
+                            actions.push(Action::SettingsChanged);
+                        }
+                        self.capturing = None;
+                        continue;
                     }
                     if modal {
                         continue;
                     }
-                    // Shortcuts that work even while typing in a text field.
-                    let global = match key {
-                        Key::T if ctrl => Some(Action::NewTab),
-                        Key::W if ctrl => Some(Action::CloseTab(self.active)),
-                        Key::Tab if ctrl => {
-                            let n = self.tabs.len();
-                            Some(Action::SwitchTab(if shift { (self.active + n - 1) % n } else { (self.active + 1) % n }))
+                    // Commands with a (changeable) shortcut.
+                    if let Some(command) = self.settings.keys.command_for(*key, *m, typing) {
+                        // Space only toggles the preview when it is not part of a typed-ahead name.
+                        let swallowed = command == Command::Preview && *key == Key::Space && self.tabs[self.active].typing_ahead();
+                        if !swallowed {
+                            self.run_command(command, actions);
+                            continue;
                         }
-                        Key::L if ctrl => Some(Action::EditAddress),
-                        Key::D if alt => Some(Action::EditAddress),
-                        Key::F4 => Some(Action::EditAddress),
-                        Key::F if ctrl => Some(Action::FocusSearch),
-                        Key::E if ctrl => Some(Action::FocusSearch),
-                        Key::F3 => Some(Action::FocusSearch),
-                        Key::F5 => Some(Action::Refresh),
-                        Key::R if ctrl => Some(Action::Refresh),
-                        Key::ArrowLeft if alt => Some(Action::Back),
-                        Key::ArrowRight if alt => Some(Action::Forward),
-                        Key::ArrowUp if alt => Some(Action::Up),
-                        _ => None,
-                    };
-                    if let Some(a) = global {
-                        actions.push(a);
-                        continue;
                     }
                     if typing {
                         continue;
                     }
-                    // Shortcuts for the file list.
-                    // In the icon view the arrows move through a grid.
+                    // Fixed keys: moving around the list.
                     let grid = self.settings.view == ViewMode::Icons;
                     let cols = if grid { self.grid_cols.max(1) } else { 1 };
                     let page = self.page_rows.max(1) * cols;
@@ -896,31 +1030,15 @@ impl App {
                         Key::ArrowUp => tab.move_focus(cur.map_or(0, |f| if f >= cols { f - cols } else { f }), shift, ctrl),
                         Key::ArrowRight if grid => tab.move_focus(cur.map_or(0, |f| f + 1), shift, ctrl),
                         Key::ArrowLeft if grid => tab.move_focus(cur.map_or(0, |f| f.saturating_sub(1)), shift, ctrl),
-                        Key::Z if ctrl && shift => actions.push(Action::Redo),
-                        Key::Z if ctrl => actions.push(Action::Undo),
-                        Key::Y if ctrl => actions.push(Action::Redo),
-                        Key::Num1 if ctrl => actions.push(Action::SetView(ViewMode::Details)),
-                        Key::Num2 if ctrl => actions.push(Action::SetView(ViewMode::Icons)),
                         Key::PageDown => tab.move_focus(cur.map_or(0, |f| f + page), shift, ctrl),
                         Key::PageUp => tab.move_focus(cur.map_or(0, |f| f.saturating_sub(page)), shift, ctrl),
                         Key::Home => tab.move_focus(0, shift, ctrl),
                         Key::End => tab.move_focus(n.saturating_sub(1), shift, ctrl),
-                        Key::Space if !ctrl && !tab.typing_ahead() => actions.push(Action::TogglePreview),
                         Key::Space if ctrl => {
                             if let Some(f) = cur {
                                 tab.toggle(f);
                             }
                         }
-                        Key::Enter if alt => actions.push(Action::Properties),
-                        Key::Enter => actions.push(Action::OpenSelection),
-                        Key::Backspace => actions.push(Action::Back),
-                        Key::Delete => actions.push(Action::Delete { permanent: shift }),
-                        Key::F2 => actions.push(Action::Rename),
-                        Key::A if ctrl => actions.push(Action::SelectAll),
-                        Key::N if ctrl && shift => actions.push(Action::NewFolder),
-                        Key::H if ctrl => actions.push(Action::ToggleHidden),
-                        Key::Comma if ctrl => actions.push(Action::OpenSettings),
-                        Key::P if alt => actions.push(Action::TogglePreview),
                         Key::Escape => {
                             if !tab.filter.is_empty() || tab.search.is_some() {
                                 actions.push(Action::ClearSearch);
@@ -1008,7 +1126,130 @@ impl App {
                 self.complain("Open a folder first to drop files into it.");
             } else {
                 let dest = tab.path.clone();
-                self.run_op(OpKind::Copy { sources: dropped, dest, clash: Clash::Ask }, ctx);
+                self.transfer(dropped, dest, false, ctx);
+            }
+        }
+    }
+
+    /// Searching the whole computer by name (wired up once the index is in place).
+    /// Turns the search box into a search of the whole computer.
+    fn search_everywhere(&mut self, ctx: &Context) {
+        self.ensure_index(ctx, false);
+        let hidden = self.settings.show_hidden;
+        let tab = &mut self.tabs[self.active];
+        tab.everywhere = Some(self.index.clone());
+        self.focus_search = true;
+        if !tab.filter.trim().is_empty() {
+            tab.start_search(ctx, hidden, false);
+        }
+    }
+
+    /// Scans the disks for the index when that has not happened yet, was a
+    /// while ago, or is asked for (`force`). The scan runs in the background;
+    /// searches meanwhile are answered from the previous contents.
+    fn ensure_index(&mut self, ctx: &Context, force: bool) {
+        const STALE: Duration = Duration::from_secs(10 * 60);
+        let stale = self.index_started.is_none_or(|at| at.elapsed() > STALE) || self.index_stale.swap(false, Ordering::Relaxed);
+        if (force || stale) && !matches!(self.index.status(), index::Status::Building { .. }) {
+            let wake = ctx.clone();
+            self.index.build(platform::index_roots(), move || wake.request_repaint());
+            self.index_started = Some(Instant::now());
+        }
+    }
+
+    /// Turns a command (from a shortcut) into the action that carries it out.
+    fn run_command(&mut self, command: Command, actions: &mut Vec<Action>) {
+        let n = self.tabs.len();
+        actions.push(match command {
+            Command::NewTab => Action::NewTab,
+            Command::CloseTab => Action::CloseTab(self.active),
+            Command::NextTab => Action::SwitchTab((self.active + 1) % n),
+            Command::PrevTab => Action::SwitchTab((self.active + n - 1) % n),
+            Command::EditAddress => Action::EditAddress,
+            Command::Search => Action::FocusSearch,
+            Command::SearchEverywhere => Action::SearchEverywhere,
+            Command::Refresh => Action::Refresh,
+            Command::Back => Action::Back,
+            Command::Forward => Action::Forward,
+            Command::Up => Action::Up,
+            Command::Open => Action::OpenSelection,
+            Command::Properties => Action::Properties,
+            Command::Recycle => Action::Delete { permanent: false },
+            Command::DeletePermanently => Action::Delete { permanent: true },
+            Command::Rename => Action::Rename,
+            Command::SelectAll => Action::SelectAll,
+            Command::NewFolder => Action::NewFolder,
+            Command::ToggleHidden => Action::ToggleHidden,
+            Command::Settings => Action::OpenSettings,
+            Command::Preview => Action::TogglePreview,
+            Command::Undo => Action::Undo,
+            Command::Redo => Action::Redo,
+            Command::ViewDetails => Action::SetView(ViewMode::Details),
+            Command::ViewIcons => Action::SetView(ViewMode::Icons),
+            Command::ViewMap => Action::SetView(ViewMode::Map),
+            Command::SplitView => Action::ToggleSplit,
+            Command::SwitchPane => Action::SwitchPane,
+            Command::CopyToOtherPane => Action::ToOtherPane { moving: false },
+            Command::MoveToOtherPane => Action::ToOtherPane { moving: true },
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Two panes
+    // ------------------------------------------------------------------
+
+    /// Index of the tab shown in the pane that does not have the keyboard.
+    pub fn other_pane(&self) -> Option<usize> {
+        let pane = self.pane.as_ref()?;
+        self.tabs.iter().position(|t| t.id == pane.other).filter(|&i| i != self.active)
+    }
+
+    fn toggle_split(&mut self, ctx: &Context) {
+        if self.pane.take().is_some() {
+            self.settings.split = false;
+        } else {
+            // The second pane needs a tab of its own: reuse the neighbour, or open one.
+            if self.tabs.len() == 1 {
+                let here = self.tab().path.clone();
+                let sort = (self.tab().sort, self.tab().asc);
+                let id = self.next_tab_id;
+                self.next_tab_id += 1;
+                let tab = Tab::new(id, here, sort, &mut self.cache, ctx);
+                self.tabs.push(tab);
+            }
+            let other = (self.active + 1) % self.tabs.len();
+            self.pane = Some(Pane { other: self.tabs[other].id, active_on_right: false });
+            self.settings.split = true;
+        }
+        self.band = None;
+        self.save_settings();
+    }
+
+    /// Gives the keyboard to the other pane.
+    fn switch_pane(&mut self) {
+        let Some(other) = self.other_pane() else { return };
+        let mine = self.tabs[self.active].id;
+        if let Some(pane) = &mut self.pane {
+            pane.other = mine;
+            pane.active_on_right = !pane.active_on_right;
+        }
+        self.active = other;
+        self.address_edit = None;
+        self.band = None;
+    }
+
+    /// After tabs were closed: make sure the second pane still has a tab.
+    fn repair_panes(&mut self) {
+        let Some(pane) = &mut self.pane else { return };
+        let active_id = self.tabs[self.active].id;
+        let valid = self.tabs.iter().any(|t| t.id == pane.other) && pane.other != active_id;
+        if !valid {
+            match self.tabs.iter().find(|t| t.id != active_id) {
+                Some(t) => pane.other = t.id,
+                None => {
+                    self.pane = None;
+                    self.settings.split = false;
+                }
             }
         }
     }
@@ -1019,6 +1260,21 @@ impl App {
 
     fn apply(&mut self, action: Action, ctx: &Context) {
         let hidden = self.settings.show_hidden;
+        // Inside an archive nothing can be changed, and its items are not real files.
+        if self.tab().archive.is_some() {
+            let changes = matches!(
+                action,
+                Action::Cut | Action::Paste | Action::Delete { .. } | Action::Rename | Action::NewFolder | Action::NewFile | Action::Compress | Action::ToOtherPane { moving: true }
+            );
+            if changes {
+                self.say(READ_ONLY_ARCHIVE);
+                return;
+            }
+            if matches!(action, Action::Properties | Action::Terminal | Action::OpenWith(_)) {
+                self.say("Not available inside an archive: extract the items first");
+                return;
+            }
+        }
         match action {
             Action::Navigate(path) => {
                 self.address_edit = None;
@@ -1026,8 +1282,9 @@ impl App {
             }
             Action::NavigateTyped(text) => {
                 let path = platform::normalize_input(&text);
-                // A file path opens its folder with the file selected.
-                let file = path.is_file().then(|| path.file_name().map(|n| n.to_string_lossy().into_owned())).flatten();
+                // A file path opens its folder with the file selected (an archive opens like a folder).
+                let browsable = path.file_name().is_some_and(|n| crate::arcview::can_browse(&n.to_string_lossy()));
+                let file = (!browsable && path.is_file()).then(|| path.file_name().map(|n| n.to_string_lossy().into_owned())).flatten();
                 match (file, path.parent()) {
                     (Some(name), Some(parent)) => {
                         let tab = &mut self.tabs[self.active];
@@ -1047,10 +1304,14 @@ impl App {
                     if self.active > i || self.active >= self.tabs.len() {
                         self.active = self.active.saturating_sub(1);
                     }
+                    self.repair_panes();
                 }
             }
             Action::SwitchTab(i) => {
-                if i < self.tabs.len() && i != self.active {
+                if self.other_pane() == Some(i) {
+                    // The tab is already on screen in the other pane: go there.
+                    self.switch_pane();
+                } else if i < self.tabs.len() && i != self.active {
                     self.active = i;
                     self.address_edit = None;
                     self.band = None;
@@ -1064,6 +1325,10 @@ impl App {
             Action::Forward => self.tabs[self.active].forward(&mut self.cache, ctx, hidden),
             Action::Up => self.tabs[self.active].up(&mut self.cache, ctx, hidden),
             Action::Refresh => {
+                self.dir_sizes.clear();
+                if self.tab().everywhere.is_some() {
+                    self.ensure_index(ctx, true);
+                }
                 self.tab_mut().refresh(ctx);
                 platform::scan_sidebar(self.side_tx.clone(), ctx.clone());
             }
@@ -1075,7 +1340,7 @@ impl App {
             Action::OpenSelection => {
                 if let Some(vi) = self.tab().single_selected() {
                     self.open_row(vi, ctx);
-                } else {
+                } else if self.tab().archive.is_none() {
                     let tab = self.tab();
                     let files: Vec<PathBuf> = (0..tab.view.len())
                         .filter(|&vi| tab.entry(vi).selected && !tab.entry(vi).is_dir())
@@ -1162,18 +1427,24 @@ impl App {
             Action::FocusSearch => self.focus_search = true,
             Action::FilterChanged => {
                 let tab = &mut self.tabs[self.active];
-                if tab.search.is_some() {
-                    // Editing the query drops back to live filtering of the folder.
-                    let text = std::mem::take(&mut tab.filter);
-                    tab.end_search(ctx, hidden);
-                    tab.filter = text;
+                if tab.everywhere.is_some() && !tab.filter.trim().is_empty() {
+                    // The index answers in milliseconds, so it is asked on every keystroke.
+                    tab.start_search(ctx, hidden, false);
+                } else {
+                    if tab.search.is_some() {
+                        // Editing the query drops back to live filtering of the folder.
+                        let text = std::mem::take(&mut tab.filter);
+                        tab.end_search(ctx, hidden);
+                        tab.filter = text;
+                    }
+                    tab.refilter(hidden);
                 }
-                tab.refilter(hidden);
             }
             Action::DeepSearch(inside) => self.tabs[self.active].start_search(ctx, hidden, inside),
             Action::ClearSearch => {
                 let tab = &mut self.tabs[self.active];
                 tab.filter.clear();
+                tab.everywhere = None;
                 if tab.search.is_some() {
                     tab.end_search(ctx, hidden);
                 } else {
@@ -1200,6 +1471,70 @@ impl App {
                 }
             }
             Action::SetView(mode) => self.set_view(mode),
+            Action::ToggleSplit => self.toggle_split(ctx),
+            Action::SwitchPane => self.switch_pane(),
+            Action::FocusPane(index) => {
+                if self.other_pane() == Some(index) {
+                    self.switch_pane();
+                }
+            }
+            Action::ToOtherPane { moving } => {
+                let Some(other) = self.other_pane() else {
+                    self.say("Turn on the two-pane view first (F8)");
+                    return;
+                };
+                let sources = self.tab().selected_paths();
+                let dest = self.tabs[other].path.clone();
+                if sources.is_empty() || dest.as_os_str().is_empty() || self.tabs[other].search.is_some() {
+                    return;
+                }
+                self.transfer(sources, dest, moving, ctx);
+            }
+            Action::PauseOp(id) => {
+                if let Some(job) = self.ops.iter().find(|j| j.id == id) {
+                    let paused = &job.run.progress.paused;
+                    paused.store(!paused.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+            }
+            Action::ToggleTransfers => {
+                self.show_transfers = !self.show_transfers;
+                self.transfers_dismissed = !self.show_transfers;
+            }
+            Action::CaptureShortcut(command, add) => {
+                self.capturing = Some(command);
+                self.capture_adds = add;
+            }
+            Action::ClearShortcut(command) => {
+                self.settings.keys.set(command, Vec::new());
+                self.settings_changed(ctx);
+            }
+            Action::ResetShortcuts => {
+                self.settings.keys = crate::keys::Keymap::default();
+                self.settings_changed(ctx);
+            }
+            Action::AddNetwork => {
+                self.network_text.clear();
+                self.dialog = Some(Dialog::AddNetwork { focus: true });
+            }
+            Action::ConfirmNetwork => {
+                self.dialog = None;
+                match platform::network_place(&self.network_text) {
+                    Ok(place) => {
+                        if !self.settings.network.contains(&place) {
+                            self.settings.network.push(place.clone());
+                            self.save_settings();
+                        }
+                        let hidden = self.settings.show_hidden;
+                        self.tabs[self.active].navigate(place, &mut self.cache, ctx, hidden);
+                    }
+                    Err(why) => self.complain(why),
+                }
+            }
+            Action::RemoveNetwork(place) => {
+                self.settings.network.retain(|p| *p != place);
+                self.save_settings();
+            }
+            Action::SearchEverywhere => self.search_everywhere(ctx),
             Action::OpenSettings => {
                 self.save_settings();
                 self.dialog = Some(Dialog::Settings);
@@ -1226,6 +1561,17 @@ impl App {
             }
             Action::Extract => {
                 let tab = self.tab();
+                // Inside an archive: the selected items (or all of it) land beside the archive file.
+                if let Some((archive, _)) = tab.archive.clone() {
+                    let Some(dest) = archive.parent().map(Path::to_path_buf) else { return };
+                    let picked = tab.selected_paths();
+                    if picked.is_empty() {
+                        self.run_op(OpKind::Extract { archives: vec![archive], dest }, ctx);
+                    } else {
+                        self.transfer(picked, dest, false, ctx);
+                    }
+                    return;
+                }
                 let archives: Vec<PathBuf> = tab.selected_paths().into_iter().filter(|p| p.file_name().is_some_and(|n| crate::archive::format_of(&n.to_string_lossy()).is_some())).collect();
                 if !archives.is_empty() && !tab.path.as_os_str().is_empty() {
                     let dest = if tab.search.is_some() { archives[0].parent().map(Path::to_path_buf).unwrap_or_else(|| tab.path.clone()) } else { tab.path.clone() };
@@ -1268,18 +1614,24 @@ impl App {
                 None => self.say("Nothing to redo"),
             },
             Action::AnswerClash(choice) => {
-                if let Some(Dialog::Clash { job, .. }) = self.dialog.take() {
+                if let Some(Dialog::Clash { job, items, choices, .. }) = self.dialog.take() {
+                    // The button decides for everything; rows with their own choice keep it.
+                    let reply = choice.map(|all| ops::ClashAnswer {
+                        all,
+                        each: items.iter().zip(&choices).filter_map(|(item, own)| Some((item.name.clone(), (*own)?))).collect(),
+                    });
                     if let Some(job) = self.ops.iter().find(|j| j.id == job) {
-                        let _ = job.run.answer.send(choice);
+                        let _ = job.run.answer.send(reply);
                     }
                 }
             }
-            Action::DropInto { sources, dest, copy } => {
-                let clash = Clash::Ask;
-                let kind = if copy { OpKind::Copy { sources, dest, clash } } else { OpKind::Move { sources, dest, clash } };
-                self.run_op(kind, ctx);
+            Action::DropInto { sources, dest, copy } => self.transfer(sources, dest, !copy, ctx),
+            Action::DragOut(paths) => {
+                // Items inside an archive are not files another application could take.
+                if self.tab().archive.is_none() {
+                    self.drag_out(paths, ctx);
+                }
             }
-            Action::DragOut(paths) => self.drag_out(paths, ctx),
         }
     }
 
@@ -1296,7 +1648,16 @@ impl App {
     fn open_row(&mut self, vi: usize, ctx: &Context) {
         let hidden = self.settings.show_hidden;
         let path = self.tab().entry_path(vi);
-        if self.tab().entry(vi).is_dir() {
+        let entry = self.tab().entry(vi);
+        let (is_dir, name) = (entry.is_dir(), entry.fname().to_string());
+        if is_dir {
+            self.tabs[self.active].navigate(path, &mut self.cache, ctx, hidden);
+        } else if let Some((archive, folder)) = self.tab().archive.clone() {
+            // A file inside an archive: unpacked to a temporary place and opened from there.
+            self.say(format!("Opening {name} from the archive…"));
+            crate::arcview::open_item(archive, crate::arcview::join(&folder, &name), self.notes_tx.clone());
+        } else if crate::arcview::can_browse(&name) {
+            // An archive opens like a folder.
             self.tabs[self.active].navigate(path, &mut self.cache, ctx, hidden);
         } else {
             self.launch(path);
@@ -1386,7 +1747,7 @@ impl App {
             OpKind::Move { .. } => "move",
             OpKind::Trash { .. } => "delete",
             OpKind::Delete { .. } => "permanent delete",
-            OpKind::Extract { .. } => "extraction",
+            OpKind::Extract { .. } | OpKind::ExtractItems { .. } => "extraction",
             OpKind::Compress { .. } => "new archive",
             OpKind::Replay { .. } => "change",
         };
@@ -1399,7 +1760,12 @@ impl App {
         // With holding switched off in the settings, deletes and replaces are immediate.
         let holding = self.holding.clone().filter(|_| self.settings.hold_minutes > 0);
         let run = ops::start(kind, holding, ctx.clone());
-        self.ops.push(Job { id, run, record });
+        let detail = match &run.affects {
+            Some(folder) => format!("in {}", platform::display_name(folder)),
+            None => String::new(),
+        };
+        let now = Instant::now();
+        self.ops.push(Job { id, run, record, detail, started: now, speed: 0.0, sample: (now, 0) });
     }
 
     fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
@@ -1415,8 +1781,17 @@ impl App {
             return;
         }
         let n = paths.len();
-        // Put real files on the system clipboard so other apps can paste them.
-        self.os_clip_ok = self.clipboard().is_some_and(|c| c.set().file_list(&paths).is_ok());
+        if self.tab().archive.is_some() {
+            // Items inside an archive are not files other apps could paste, and
+            // whatever files the system clipboard held must not be pasted instead.
+            if let Some(c) = self.clipboard() {
+                let _ = c.clear();
+            }
+            self.os_clip_ok = false;
+        } else {
+            // Put real files on the system clipboard so other apps can paste them.
+            self.os_clip_ok = self.clipboard().is_some_and(|c| c.set().file_list(&paths).is_ok());
+        }
         self.local_clip = paths.clone();
         self.cut = if cut { paths.into_iter().collect() } else { HashSet::new() };
         let what = if n == 1 { "1 item".to_string() } else { format!("{} items", fsx::fmt_count(n as u64)) };
@@ -1447,10 +1822,34 @@ impl App {
             if let Some(c) = self.clipboard() {
                 let _ = c.clear();
             }
-            self.run_op(OpKind::Move { sources, dest, clash: Clash::Ask }, ctx);
-        } else {
-            self.run_op(OpKind::Copy { sources, dest, clash: Clash::Ask }, ctx);
         }
+        self.transfer(sources, dest, is_move, ctx);
+    }
+
+    /// Copies or moves `sources` into the folder `dest`. This is where items
+    /// that live inside an archive are recognised: they are unpacked into
+    /// `dest` instead, and nothing can be put *into* an archive.
+    fn transfer(&mut self, sources: Vec<PathBuf>, dest: PathBuf, moving: bool, ctx: &Context) {
+        if sources.is_empty() {
+            return;
+        }
+        if crate::arcview::locate(&dest).is_some() {
+            self.say(READ_ONLY_ARCHIVE);
+            return;
+        }
+        // Everything picked in one go comes from one folder, so the first item tells.
+        if let Some((archive, folder)) = sources[0].parent().and_then(crate::arcview::locate) {
+            let here = sources[0].parent();
+            let names: Vec<String> = sources.iter().filter(|s| s.parent() == here).filter_map(|s| Some(s.file_name()?.to_string_lossy().into_owned())).collect();
+            // Sizes for the progress bar, when the listing is still on screen.
+            let shown = self.tabs.iter().find(|t| Some(t.path.as_path()) == here);
+            let bytes = shown.map_or(0, |t| t.entries.iter().filter(|e| names.iter().any(|n| **n == *e.name)).map(|e| e.size).sum());
+            let inner = names.iter().map(|n| crate::arcview::join(&folder, n)).collect();
+            self.run_op(OpKind::ExtractItems { archive, inner, dest, bytes }, ctx);
+            return;
+        }
+        let clash = Clash::Ask;
+        self.run_op(if moving { OpKind::Move { sources, dest, clash } } else { OpKind::Copy { sources, dest, clash } }, ctx);
     }
 
     pub fn can_paste(&self) -> bool {
@@ -1570,7 +1969,10 @@ impl App {
 
     fn busy(&self) -> bool {
         // An operation waiting for an answer in a dialog does not count: the script has to answer it.
-        let working = !self.ops.is_empty() && !matches!(self.dialog, Some(Dialog::Clash { .. }));
+        // A script has to be able to answer a clash dialog, and to pause a running operation.
+        let paused = self.ops.iter().any(|job| job.run.progress.paused.load(Ordering::Relaxed));
+        let wants_pause = matches!(self.hooks.first(), Some(Hook::Do(name)) if name == "pause");
+        let working = !self.ops.is_empty() && !matches!(self.dialog, Some(Dialog::Clash { .. })) && !paused && !wants_pause;
         self.tab().loading || working || !self.inject.is_empty() || self.pending_shot.is_some()
     }
 
@@ -1581,6 +1983,14 @@ impl App {
         ctx.request_repaint();
         if self.busy() {
             return;
+        }
+        // Scripted clicks arrive a frame apart; leave a gap so separate steps are separate clicks.
+        if matches!(self.hooks.first(), Some(Hook::Click { .. })) {
+            // (a third click within 0.6 s of the first would count as a triple-click)
+            if self.last_scripted_click.elapsed() < Duration::from_millis(750) {
+                return;
+            }
+            self.last_scripted_click = Instant::now();
         }
         let hidden = self.settings.show_hidden;
         let hook = self.hooks.remove(0);
@@ -1669,6 +2079,9 @@ impl App {
                     "preview" => Some(Action::TogglePreview),
                     "settings" => Some(Action::OpenSettings),
                     "search-inside" => Some(Action::DeepSearch(true)),
+                    "pause" | "resume" => self.ops.first().map(|job| Action::PauseOp(job.id())),
+                    "network" => Some(Action::AddNetwork),
+                    "everywhere" => Some(Action::SearchEverywhere),
                     _ => None,
                 };
                 if let Some(action) = action {
@@ -1759,17 +2172,43 @@ fn save_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), Box<
 
 /// Owns the file-system watcher on its own thread, so that pointing it at a
 /// slow (network / WSL) folder can never stall a frame.
-fn spawn_watcher(dirty: Arc<AtomicBool>, ctx: Context) -> Sender<Option<PathBuf>> {
+fn spawn_watcher(dirty: Arc<AtomicBool>, index: Index, index_stale: Arc<AtomicBool>, ctx: Context) -> Sender<Option<PathBuf>> {
+    use notify::event::{ModifyKind, RenameMode};
     use notify::{EventKind, RecursiveMode, Watcher};
     let (tx, rx) = channel::<Option<PathBuf>>();
     std::thread::Builder::new()
         .name("watcher".into())
         .spawn(move || {
+            // Each change costs the index a pass over its entries, so a flood of
+            // them (a big copy landing in this folder) is not followed one by
+            // one: the index is marked stale and scanned again when next used.
+            let mut burst = (Instant::now(), 0u32);
             let handler = move |res: notify::Result<notify::Event>| {
                 if let Ok(ev) = res {
                     if !matches!(ev.kind, EventKind::Access(_)) {
                         dirty.store(true, Ordering::Relaxed);
                         ctx.request_repaint();
+                    }
+                    // Keep the whole-computer index in step with what happens in the folders on screen.
+                    if burst.0.elapsed() > Duration::from_secs(2) {
+                        burst = (Instant::now(), 0);
+                    }
+                    burst.1 += 1;
+                    if burst.1 > 40 {
+                        index_stale.store(true, Ordering::Relaxed);
+                    } else if index.built() {
+                        let (gone, new): (&[PathBuf], &[PathBuf]) = match ev.kind {
+                            EventKind::Create(_) | EventKind::Modify(ModifyKind::Name(RenameMode::To)) => (&[], &ev.paths),
+                            EventKind::Remove(_) | EventKind::Modify(ModifyKind::Name(RenameMode::From)) => (&ev.paths, &[]),
+                            EventKind::Modify(ModifyKind::Name(RenameMode::Both)) if ev.paths.len() == 2 => (&ev.paths[..1], &ev.paths[1..]),
+                            _ => (&[], &[]),
+                        };
+                        for path in gone {
+                            index.note_removed(path);
+                        }
+                        for path in new {
+                            index.note_created(path, path.is_dir());
+                        }
                     }
                 }
             };

@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=Blitz
+GenericName=File Manager
+Comment=A very fast file explorer
+# install.sh rewrites the two lines below to the full path of the installed
+# binary. As written they suit a package that puts blitz in /usr/bin.
+Exec=blitz %f
+TryExec=blitz
+Icon=blitz
+Terminal=false
+Categories=System;FileTools;FileManager;
+MimeType=inode/directory;
+Keywords=files;folders;explorer;
+StartupWMClass=blitz

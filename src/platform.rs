@@ -23,6 +23,7 @@ pub enum PlaceIcon {
     Network,
     Linux,
     Folder,
+    Cloud,
 }
 
 #[derive(Clone, Debug)]
@@ -36,6 +37,8 @@ pub enum SidebarMsg {
     Places(Vec<Place>),
     Drives(Vec<Place>),
     Extra(&'static str, Vec<Place>),
+    Cloud(Vec<Place>),
+    Mounted(Vec<Place>),
 }
 
 /// Name of the virtual root that lists the drives (Windows only; its path is empty).
@@ -51,6 +54,9 @@ pub fn scan_sidebar(tx: Sender<SidebarMsg>, ctx: eframe::egui::Context) {
             let _ = tx.send(SidebarMsg::Places(quick_places()));
             ctx.request_repaint();
             let _ = tx.send(SidebarMsg::Drives(drives()));
+            ctx.request_repaint();
+            let _ = tx.send(SidebarMsg::Cloud(cloud_places()));
+            let _ = tx.send(SidebarMsg::Mounted(mounted_shares()));
             ctx.request_repaint();
             let (title, extra) = extras();
             let _ = tx.send(SidebarMsg::Extra(title, extra));
@@ -78,6 +84,20 @@ fn quick_places() -> Vec<Place> {
         out.push(Place { label: label.to_string(), path, icon });
     }
     out
+}
+
+/// What a search of the whole computer covers: every fixed disk on Windows,
+/// the whole tree on Linux (the index leaves out virtual and network mounts).
+pub fn index_roots() -> Vec<PathBuf> {
+    #[cfg(windows)]
+    {
+        const DRIVE_FIXED: u32 = 3;
+        drive_letters().into_iter().filter(|(_, kind)| *kind == DRIVE_FIXED).map(|(root, _)| PathBuf::from(root)).collect()
+    }
+    #[cfg(unix)]
+    {
+        vec![PathBuf::from("/")]
+    }
 }
 
 pub fn home_dir() -> PathBuf {
@@ -370,6 +390,124 @@ pub fn open_terminal(dir: &Path) -> Result<(), String> {
             }
         }
         Err("No terminal emulator found".to_string())
+    }
+}
+
+// ------------------------- Network and cloud places -------------------------
+
+/// Turns what the user typed into a folder path for a network place.
+///
+/// Windows shares are ordinary paths (`\\server\share`), so `smb://` addresses
+/// are simply rewritten. On Linux, `smb://` and `sftp://` addresses are handed
+/// to the desktop's own mounting service (`gio mount`), which exposes them as
+/// folders. There is no built-in SFTP client: on Windows those need to be
+/// mounted as a drive by another tool first.
+pub fn network_place(typed: &str) -> Result<PathBuf, String> {
+    let text = typed.trim().trim_matches('"').trim();
+    if text.is_empty() {
+        return Err("Type the address of a shared folder first.".to_string());
+    }
+    let scheme = text.split_once("://").map(|(s, rest)| (s.to_ascii_lowercase(), rest));
+    #[cfg(windows)]
+    {
+        match scheme {
+            Some((s, rest)) if s == "smb" || s == "file" => {
+                let rest = rest.trim_matches('/').replace('/', "\\");
+                if rest.is_empty() { Err("That address has no server name.".to_string()) } else { Ok(PathBuf::from(format!(r"\\{rest}"))) }
+            }
+            Some((s, _)) => Err(format!(
+                "{}:// places cannot be opened directly on Windows. Mount it as a drive with another tool (or inside WSL) and add that folder instead.",
+                s
+            )),
+            None if text.starts_with("//") || text.starts_with(r"\\") => Ok(PathBuf::from(text.replace('/', "\\"))),
+            None => Ok(normalize_input(text)),
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::process::{Command, Stdio};
+        let Some((_, rest)) = scheme else { return Ok(normalize_input(text)) };
+        // "user@server/share" -> "server"
+        let host = rest.split('/').next().unwrap_or("").rsplit('@').next().unwrap_or("").to_string();
+        if host.is_empty() {
+            return Err("That address has no server name.".to_string());
+        }
+        let mounts = || -> Vec<PathBuf> {
+            let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else { return Vec::new() };
+            std::fs::read_dir(Path::new(&runtime).join("gvfs")).map(|rd| rd.flatten().map(|e| e.path()).collect()).unwrap_or_default()
+        };
+        let find = |list: &[PathBuf]| list.iter().find(|p| p.to_string_lossy().contains(&host)).cloned();
+        if let Some(found) = find(&mounts()) {
+            return Ok(found);
+        }
+        // Ask the desktop to mount it; this only works without a password prompt.
+        let mounted = Command::new("gio").args(["mount", text]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).status();
+        match (mounted, find(&mounts())) {
+            (_, Some(found)) => Ok(found),
+            (Err(_), None) => Err("Network addresses need the desktop's mounting service (gio), which was not found. Mount the share and add its folder instead.".to_string()),
+            (Ok(_), None) => Err("Could not mount that address. If it needs a password, connect to it once in your desktop's file manager, then add it here again.".to_string()),
+        }
+    }
+}
+
+/// Folders kept in sync by cloud storage apps, where they are installed.
+fn cloud_places() -> Vec<Place> {
+    let mut out: Vec<Place> = Vec::new();
+    let mut add = |label: &str, path: PathBuf| {
+        // The same folder can be spelled differently (case, trailing slash) by different sources.
+        let key = |p: &Path| p.to_string_lossy().trim_end_matches(['\\', '/']).to_lowercase();
+        if path.is_dir() && !out.iter().any(|p| key(&p.path) == key(&path)) {
+            // Two different folders with one name (say, an old OneDrive folder
+            // next to the current one) are told apart by where they are.
+            let label = if out.iter().any(|p| p.label == label) {
+                let parent = path.parent().map(display_name).unwrap_or_default();
+                format!("{label} ({parent})")
+            } else {
+                label.to_string()
+            };
+            out.push(Place { label, path, icon: PlaceIcon::Cloud });
+        }
+    };
+    for (label, var) in [("OneDrive", "OneDrive"), ("OneDrive", "OneDriveConsumer"), ("OneDrive (work)", "OneDriveCommercial")] {
+        if let Some(path) = std::env::var_os(var) {
+            add(label, PathBuf::from(path));
+        }
+    }
+    let home = home_dir();
+    for (label, folder) in [
+        ("OneDrive", "OneDrive"),
+        ("Dropbox", "Dropbox"),
+        ("Google Drive", "Google Drive"),
+        ("Google Drive", "GoogleDrive"),
+        ("iCloud Drive", "iCloudDrive"),
+        ("Nextcloud", "Nextcloud"),
+        ("pCloud", "pCloudDrive"),
+        ("MEGA", "MEGA"),
+    ] {
+        add(label, home.join(folder));
+    }
+    // Google Drive for desktop mounts itself as a drive on Windows.
+    #[cfg(windows)]
+    for (root, _) in drive_letters() {
+        add("Google Drive", PathBuf::from(format!("{root}My Drive")));
+    }
+    out
+}
+
+/// Network shares that are currently mounted (Linux: through the desktop).
+fn mounted_shares() -> Vec<Place> {
+    #[cfg(unix)]
+    {
+        let Some(runtime) = std::env::var_os("XDG_RUNTIME_DIR") else { return Vec::new() };
+        let Ok(entries) = std::fs::read_dir(Path::new(&runtime).join("gvfs")) else { return Vec::new() };
+        entries
+            .flatten()
+            .map(|e| Place { label: e.file_name().to_string_lossy().into_owned(), path: e.path(), icon: PlaceIcon::Network })
+            .collect()
+    }
+    #[cfg(windows)]
+    {
+        Vec::new() // mapped network drives already appear under Drives
     }
 }
 

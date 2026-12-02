@@ -8,7 +8,8 @@ use std::time::{Duration, Instant};
 
 use eframe::egui::Context;
 
-use crate::fsx::{self, Entry, Matcher, SortKey};
+use crate::fsx::{self, Entry, SortKey};
+use crate::index::Index;
 use crate::loader::{self, Load, Msg};
 use crate::platform;
 
@@ -96,6 +97,12 @@ pub struct Tab {
     search_hidden: bool,
     /// The current search looks inside files rather than at names.
     pub search_inside: bool,
+    /// Set while the search box searches the whole computer through the index
+    /// rather than this folder. Results then carry full paths as their names.
+    pub everywhere: Option<Index>,
+    /// Set while this tab shows the inside of an archive: the archive file and
+    /// the folder inside it. Everything in such a tab is read-only.
+    pub archive: Option<(PathBuf, String)>,
 
     /// Keyboard cursor and range-selection anchor, as indices into `view`.
     pub focus: Option<usize>,
@@ -141,6 +148,8 @@ impl Tab {
             search: None,
             search_hidden: false,
             search_inside: false,
+            everywhere: None,
+            archive: None,
             focus: None,
             anchor: None,
             sel_count: 0,
@@ -230,9 +239,11 @@ impl Tab {
             self.select_after_load.push(child);
         }
 
+        self.archive = crate::arcview::locate(&path);
         self.path = path;
         self.filter.clear();
         self.search = None;
+        self.everywhere = None;
         self.rename = None;
         self.error = None;
         self.truncated = false;
@@ -301,7 +312,8 @@ impl Tab {
     /// Searches the current folder and everything below it for the filter text.
     pub fn start_search(&mut self, ctx: &Context, show_hidden: bool, inside_files: bool) {
         let query = self.filter.trim().to_string();
-        if query.is_empty() || self.path.as_os_str().is_empty() {
+        let in_archive = self.archive.is_some() && self.everywhere.is_none();
+        if query.is_empty() || in_archive || (self.path.as_os_str().is_empty() && self.everywhere.is_none()) {
             return;
         }
         if self.search.is_none() && self.stash.is_none() && !self.loading && self.error.is_none() {
@@ -311,7 +323,7 @@ impl Tab {
     }
 
     fn run_search(&mut self, query: String, ctx: &Context, show_hidden: bool, inside_files: bool) {
-        self.search_inside = inside_files;
+        self.search_inside = inside_files && self.everywhere.is_none();
         self.search_hidden = show_hidden;
         self.entries = Vec::new();
         self.view.clear();
@@ -327,7 +339,10 @@ impl Tab {
         self.loading = true;
         self.load_started = Instant::now();
         // Hidden folders are only descended into when hidden files are shown.
-        self.load = Some(loader::search(self.path.clone(), query.clone(), show_hidden, inside_files, ctx.clone()));
+        self.load = Some(match &self.everywhere {
+            Some(index) => loader::search_index(index.clone(), query.clone(), show_hidden, ctx.clone()),
+            None => loader::search(self.path.clone(), query.clone(), show_hidden, inside_files, ctx.clone()),
+        });
         self.search = Some(query);
     }
 
@@ -455,12 +470,13 @@ impl Tab {
     /// Recomputes `view` from `entries`. Anything that drops out of view is
     /// deselected, so no action can ever touch a file the user cannot see.
     pub fn rebuild_view(&mut self, show_hidden: bool) {
-        let matcher = Matcher::new(if self.search.is_some() { "" } else { &self.filter });
-        let unfiltered = matcher.is_empty();
+        // The search box may hold filters such as "size:>1mb" besides a name.
+        let query = fsx::Query::parse(if self.search.is_some() { "" } else { &self.filter });
+        let unfiltered = query.is_empty();
         self.view.clear();
         self.view.reserve(self.entries.len());
         for (i, e) in self.entries.iter_mut().enumerate() {
-            if (show_hidden || !e.is_hidden()) && (unfiltered || matcher.matches(e.fname())) {
+            if (show_hidden || !e.is_hidden()) && (unfiltered || query.matches(e)) {
                 self.view.push(i as u32);
             } else {
                 e.selected = false;
@@ -473,6 +489,22 @@ impl Tab {
             self.anchor = None;
         }
         self.recount();
+    }
+
+    /// Stores a folder's total size in its row (worked out in the background).
+    pub fn set_dir_size(&mut self, name: &str, size: u64, show_hidden: bool) {
+        let Some(e) = self.entries.iter_mut().find(|e| e.is_dir() && &*e.name == name) else { return };
+        e.size = size;
+        e.flags |= fsx::F_SIZED;
+        if self.sort == SortKey::Size {
+            // The order depends on sizes: keep it right as they come in.
+            let focus_name = self.focus_name();
+            fsx::sort_entries(&mut self.entries, self.sort, self.asc);
+            self.rebuild_view(show_hidden);
+            self.restore_focus(focus_name);
+        } else {
+            self.recount();
+        }
     }
 
     pub fn set_sort(&mut self, key: SortKey, show_hidden: bool) {

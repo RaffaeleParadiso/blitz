@@ -11,18 +11,22 @@
 //!            --drag X,Y X,Y  --press X,Y  --move X,Y  --release X,Y
 //!            --key ctrl+shift+n  --type TEXT  --wait FRAMES  --shot FILE
 //!            --select N  --filter TEXT  --deep  --props  --rename  --hidden  --resize W,H
-//!            --do compress|extract|pin|preview|settings|search-inside
+//!            --do compress|extract|pin|preview|settings|search-inside|pause|resume|network|everywhere
 //!     (--persist makes a scripted run load and save its own settings file)
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
 mod archive;
+mod arcview;
+mod dirsize;
 mod fonts;
 mod fsx;
 mod history;
 mod icons;
+mod index;
 mod instance;
+mod keys;
 mod loader;
 mod ops;
 mod platform;
@@ -189,7 +193,14 @@ fn parse_key(s: &str) -> Option<(egui::Modifiers, egui::Key)> {
             "ctrl" => modifiers = modifiers | egui::Modifiers::COMMAND | egui::Modifiers::CTRL,
             "shift" => modifiers = modifiers | egui::Modifiers::SHIFT,
             "alt" => modifiers = modifiers | egui::Modifiers::ALT,
-            _ => key = egui::Key::from_name(part),
+            // Key names are case sensitive ("Enter", "F2"); accept "enter" and "f2" too.
+            _ => {
+                let mut capital = part.to_string();
+                if let Some(first) = capital.get_mut(0..1) {
+                    first.make_ascii_uppercase();
+                }
+                key = egui::Key::from_name(part).or_else(|| egui::Key::from_name(&capital));
+            }
         }
     }
     Some((modifiers, key?))

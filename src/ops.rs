@@ -29,6 +29,32 @@ pub enum Clash {
     Skip,
 }
 
+/// One name that exists on both sides, shown in the "already here" dialog.
+#[derive(Clone, Debug, PartialEq)]
+pub struct ClashInfo {
+    pub name: String,
+    pub is_dir: bool,
+    /// Size and modification time (unix seconds) of the item already in the destination.
+    pub existing: (u64, i64),
+    /// The same for the item being brought in.
+    pub incoming: (u64, i64),
+}
+
+/// The reply to a clash question: one choice for everything, which a choice
+/// for an individual name overrides.
+#[derive(Clone, Debug)]
+pub struct ClashAnswer {
+    pub all: Clash,
+    pub each: std::collections::HashMap<String, Clash>,
+}
+
+impl ClashAnswer {
+    #[cfg(test)]
+    pub fn all(choice: Clash) -> Self {
+        ClashAnswer { all: choice, each: std::collections::HashMap::new() }
+    }
+}
+
 /// One reversible thing an operation did.
 #[derive(Clone, PartialEq, Debug)]
 pub enum Atom {
@@ -50,6 +76,9 @@ pub enum OpKind {
     Delete { paths: Vec<PathBuf> },
     /// Unpack each archive into a new folder beside it (in `dest`).
     Extract { archives: Vec<PathBuf>, dest: PathBuf },
+    /// Unpack only `inner` (paths inside `archive`) into the folder `dest`;
+    /// `bytes` is their total size, for the progress bar.
+    ExtractItems { archive: PathBuf, inner: Vec<String>, dest: PathBuf, bytes: u64 },
     /// Pack `sources` into a new zip file at `target`.
     Compress { sources: Vec<PathBuf>, target: PathBuf },
     /// Replay recorded atoms: forwards (redo) or backwards (undo).
@@ -64,6 +93,7 @@ impl OpKind {
             OpKind::Trash { .. } => "Recycling",
             OpKind::Delete { .. } => "Deleting",
             OpKind::Extract { .. } => "Extracting",
+            OpKind::ExtractItems { .. } => "Unpacking",
             OpKind::Compress { .. } => "Compressing",
             OpKind::Replay { backward: true, .. } => "Undoing",
             OpKind::Replay { backward: false, .. } => "Redoing",
@@ -77,6 +107,8 @@ pub struct Progress {
     pub total_bytes: AtomicU64,
     pub done_items: AtomicU64,
     pub cancel: AtomicBool,
+    /// While set, the worker waits between files (and between chunks of a large file).
+    pub paused: AtomicBool,
 }
 
 #[derive(Default)]
@@ -101,9 +133,9 @@ pub struct Running {
     /// Folder whose listing the operation changes.
     pub affects: Option<PathBuf>,
     /// The worker asks here when names clash: the clashing names.
-    pub question: Receiver<Vec<String>>,
+    pub question: Receiver<Vec<ClashInfo>>,
     /// Reply to a question; `None` cancels the whole operation.
-    pub answer: Sender<Option<Clash>>,
+    pub answer: Sender<Option<ClashAnswer>>,
 }
 
 /// Starts `kind` on a worker. `holding` is a folder where replaced and
@@ -115,7 +147,7 @@ pub fn start(kind: OpKind, holding: Option<PathBuf>, ctx: Context) -> Running {
     let (answer, answer_rx) = channel();
     let title = kind.title();
     let affects = match &kind {
-        OpKind::Copy { dest, .. } | OpKind::Move { dest, .. } | OpKind::Extract { dest, .. } => Some(dest.clone()),
+        OpKind::Copy { dest, .. } | OpKind::Move { dest, .. } | OpKind::Extract { dest, .. } | OpKind::ExtractItems { dest, .. } => Some(dest.clone()),
         OpKind::Compress { target, .. } => target.parent().map(Path::to_path_buf),
         OpKind::Trash { paths } | OpKind::Delete { paths } => paths.first().and_then(|p| p.parent()).map(Path::to_path_buf),
         OpKind::Replay { atoms, backward } => {
@@ -140,6 +172,7 @@ pub fn start(kind: OpKind, holding: Option<PathBuf>, ctx: Context) -> Running {
                 question: question_tx,
                 answer: answer_rx,
                 stage_seq: 0,
+                each: std::collections::HashMap::new(),
             };
             w.run(kind);
             w.out.cancelled = w.cancelled();
@@ -156,9 +189,11 @@ struct Worker {
     holding: Option<PathBuf>,
     out: Finished,
     buf: Vec<u8>,
-    question: Sender<Vec<String>>,
-    answer: Receiver<Option<Clash>>,
+    question: Sender<Vec<ClashInfo>>,
+    answer: Receiver<Option<ClashAnswer>>,
     stage_seq: u32,
+    /// Per-name decisions from the clash dialog, overriding the general one.
+    each: std::collections::HashMap<String, Clash>,
 }
 
 impl Worker {
@@ -169,6 +204,13 @@ impl Worker {
     fn fail(&mut self, path: &Path, e: impl std::fmt::Display) {
         if self.out.errors.len() < 50 {
             self.out.errors.push(format!("{}: {e}", path.display()));
+        }
+    }
+
+    /// Waits here while the user has paused the operation.
+    fn pause_point(&self) {
+        while self.p.paused.load(Ordering::Relaxed) && !self.cancelled() {
+            std::thread::sleep(std::time::Duration::from_millis(60));
         }
     }
 
@@ -240,6 +282,22 @@ impl Worker {
                     self.tick();
                 }
             }
+            OpKind::ExtractItems { archive, inner, dest, bytes } => {
+                self.p.total_bytes.store(bytes, Ordering::Relaxed);
+                match crate::archive::extract_items(&archive, &inner, &dest, &self.p.cancel, &self.p.done_bytes) {
+                    // After a cancel this names what had been started, so undo can clear it away.
+                    Ok(made) => {
+                        for path in made {
+                            if let Some(n) = path.file_name() {
+                                self.out.created.push(n.to_string_lossy().into_owned());
+                            }
+                            self.out.atoms.push(Atom::Create(path));
+                        }
+                    }
+                    Err(e) => self.fail(&archive, e),
+                }
+                self.tick();
+            }
             OpKind::Compress { sources, target } => {
                 self.p.total_bytes.store(total_size(&sources, &self.p.cancel), Ordering::Relaxed);
                 match crate::archive::compress(&sources, &target, &self.p.cancel, &self.p.done_bytes) {
@@ -266,12 +324,17 @@ impl Worker {
         if clash != Clash::Ask {
             return Some(clash);
         }
-        let clashing: Vec<String> = sources
+        let details = |p: &Path| fs::symlink_metadata(p).map(|m| (m.is_dir(), if m.is_dir() { 0 } else { m.len() }, crate::loader::unix_mtime(&m))).unwrap_or((false, 0, i64::MIN));
+        let clashing: Vec<ClashInfo> = sources
             .iter()
             .filter(|s| s.parent() != Some(dest))
-            .filter_map(|s| s.file_name())
-            .filter(|name| exists(&dest.join(name)))
-            .map(|name| name.to_string_lossy().into_owned())
+            .filter_map(|s| Some((s, s.file_name()?)))
+            .filter(|(_, name)| exists(&dest.join(name)))
+            .map(|(source, name)| {
+                let (is_dir, new_size, new_time) = details(source);
+                let (_, old_size, old_time) = details(&dest.join(name));
+                ClashInfo { name: name.to_string_lossy().into_owned(), is_dir, existing: (old_size, old_time), incoming: (new_size, new_time) }
+            })
             .collect();
         if clashing.is_empty() {
             return Some(Clash::KeepBoth);
@@ -279,7 +342,10 @@ impl Worker {
         let _ = self.question.send(clashing);
         self.ctx.request_repaint();
         match self.answer.recv() {
-            Ok(Some(choice)) if choice != Clash::Ask => Some(choice),
+            Ok(Some(reply)) if reply.all != Clash::Ask => {
+                self.each = reply.each;
+                Some(reply.all)
+            }
             _ => {
                 self.p.cancel.store(true, Ordering::Relaxed);
                 None
@@ -301,6 +367,9 @@ impl Worker {
         }
         let direct = dest_dir.join(name);
         let name = name.to_string_lossy();
+        self.pause_point();
+        // A choice made for this particular name wins over the general one.
+        let clash = if top { self.each.get(name.as_ref()).copied().filter(|c| *c != Clash::Ask).unwrap_or(clash) } else { clash };
         let target = if same_dir {
             unique_name(dest_dir, &name, true) // duplicate in place: "name - Copy"
         } else if !exists(&direct) {
@@ -496,6 +565,7 @@ impl Worker {
         }
         fs::create_dir(dst)?;
         for entry in fs::read_dir(src)? {
+            self.pause_point();
             if self.cancelled() {
                 return Ok(());
             }
@@ -525,6 +595,7 @@ impl Worker {
         let mut input = fs::File::open(src)?;
         let mut output = fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
         loop {
+            self.pause_point();
             if self.cancelled() {
                 drop(output);
                 let _ = fs::remove_file(dst);
@@ -809,9 +880,32 @@ mod tests {
 
         // Answered "skip".
         let op = start(copy(vec![src.join("a.txt")], &dst, Clash::Ask), None, Context::default());
-        assert_eq!(op.question.recv().unwrap(), ["a.txt"]);
-        op.answer.send(Some(Clash::Skip)).unwrap();
+        let asked = op.question.recv().unwrap();
+        assert_eq!((asked.len(), asked[0].name.as_str(), asked[0].existing.0, asked[0].incoming.0), (1, "a.txt", 3, 3));
+        op.answer.send(Some(ClashAnswer::all(Clash::Skip))).unwrap();
         assert_eq!(op.rx.recv().unwrap().skipped, 1);
+
+        // One answer for the rest, another for a single name; what does not clash is just copied.
+        for (name, body) in [("b.txt", "new b"), ("c.txt", "new c")] {
+            fs::write(src.join(name), body).unwrap();
+        }
+        fs::write(dst.join("b.txt"), "old b").unwrap();
+        let all = vec![src.join("a.txt"), src.join("b.txt"), src.join("c.txt")];
+        let op = start(copy(all, &dst, Clash::Ask), None, Context::default());
+        let asked: Vec<String> = op.question.recv().unwrap().into_iter().map(|c| c.name).collect();
+        assert_eq!(asked, ["a.txt", "b.txt"]);
+        let each = [("a.txt".to_string(), Clash::KeepBoth)].into_iter().collect();
+        op.answer.send(Some(ClashAnswer { all: Clash::Skip, each })).unwrap();
+        let r = op.rx.recv().unwrap();
+        assert_eq!(r.skipped, 1);
+        assert_eq!((text(&dst.join("a.txt")).as_str(), text(&dst.join("a (2).txt")).as_str()), ("old", "new"));
+        assert_eq!((text(&dst.join("b.txt")).as_str(), text(&dst.join("c.txt")).as_str()), ("old b", "new c"));
+        fs::remove_file(dst.join("a (2).txt")).unwrap();
+        fs::remove_file(dst.join("c.txt")).unwrap();
+        fs::remove_file(dst.join("b.txt")).unwrap();
+        for name in ["b.txt", "c.txt"] {
+            fs::remove_file(src.join(name)).unwrap();
+        }
 
         // Dismissed: nothing happens.
         let op = start(copy(vec![src.join("a.txt")], &dst, Clash::Ask), None, Context::default());

@@ -19,6 +19,13 @@ trash = "5.4.0"
 zip = { version = "2", default-features = false, features = ["deflate"] }
 tar = "0.4.46"
 flate2 = "1.1.11"
+# Reading .7z archives, in pure Rust (no C compiler needed). LZMA and LZMA2
+# are built in; bzip2 and ppmd are the other two methods 7-Zip itself offers.
+sevenz-rust2 = { version = "0.20", default-features = false, features = ["bzip2", "ppmd"] }
+
+[dev-dependencies]
+# The tests build a small .7z to unpack; the app itself only reads them.
+sevenz-rust2 = { version = "0.20", default-features = false, features = ["compress"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
@@ -40,6 +47,7 @@ opt-level = 3
 [profile.release]
 opt-level = 3
 lto = "fat"
+# No `panic = "abort"`: a decoder choking on a damaged archive is caught
+# (see archive.rs) instead of closing the window.
 codegen-units = 1
-panic = "abort"
 strip = true

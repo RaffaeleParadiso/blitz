@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Blitz icon: the same amber folder the program draws for its window icon
+     (see app_icon in src/main.rs). Transparent background. -->
+<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
+  <title>Blitz</title>
+  <!-- tab and back of the folder -->
+  <rect x="5" y="10" width="25" height="20" rx="5" ry="5" fill="#D99A1E"/>
+  <rect x="5" y="16" width="54" height="24" rx="6" ry="6" fill="#D99A1E"/>
+  <!-- front of the folder -->
+  <rect x="5" y="22" width="54" height="32" rx="6" ry="6" fill="#F6C44F"/>
+</svg>

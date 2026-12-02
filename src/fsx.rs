@@ -17,6 +17,10 @@ pub const F_HIDDEN: u8 = 2;
 pub const F_SYMLINK: u8 = 4;
 pub const F_READONLY: u8 = 8;
 pub const F_DRIVE: u8 = 16;
+/// A folder whose total size has been worked out and stored in `size`.
+pub const F_SIZED: u8 = 32;
+/// A cloud file that is not downloaded yet (reading it would fetch it).
+pub const F_ONLINE: u8 = 64;
 
 /// Sentinel for "modification time unknown".
 pub const NO_TIME: i64 = i64::MIN;
@@ -147,6 +151,11 @@ pub fn list_dir(path: &Path, cancel: &AtomicBool, sink: &mut dyn FnMut(Vec<Entry
                 }
                 if attrs & FILE_ATTRIBUTE_READONLY != 0 {
                     flags |= F_READONLY;
+                }
+                // Cloud placeholders (OneDrive and friends): present in the listing,
+                // contents still on the server. 0x400000 = recall on data access, 0x1000 = offline.
+                if attrs & (0x0040_0000 | 0x1000) != 0 && flags & F_DIR == 0 {
+                    flags |= F_ONLINE;
                 }
                 let size = if flags & F_DIR != 0 {
                     0
@@ -466,6 +475,156 @@ fn glob_match(pat: &[u8], text: &[u8]) -> bool {
     p == pat.len()
 }
 
+
+// ---------------------------------------------------------------------------
+// Search queries with filters
+// ---------------------------------------------------------------------------
+
+/// One condition of a search besides the name.
+#[derive(Clone, Debug, PartialEq)]
+enum Filter {
+    SizeAtLeast(u64),
+    SizeAtMost(u64),
+    Kind(Kind),
+    /// Any file (not a folder).
+    File,
+    Ext(Vec<String>),
+    ModifiedAfter(i64),
+    ModifiedBefore(i64),
+}
+
+/// What is typed in the search box: words to find in the name, plus filters
+/// written as `key:value`:
+///
+/// * `size:>10mb`, `size:<500kb`
+/// * `type:image` (also video, audio, doc, archive, code, text, app, folder, file)
+/// * `ext:pdf` or `ext:jpg,png`
+/// * `modified:today`, `yesterday`, `week`, `month`, `year`, or `modified:>2026-01-31` / `<2026-01-31`
+///
+/// Anything that is not a recognised filter is part of the name.
+#[derive(Clone)]
+pub struct Query {
+    pub name: Matcher,
+    /// The name part as typed (what a search inside files looks for).
+    pub text: String,
+    filters: Vec<Filter>,
+}
+
+fn parse_size(text: &str) -> Option<u64> {
+    let t = text.trim().to_ascii_lowercase();
+    let split = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
+    let number: f64 = t[..split].parse().ok()?;
+    let unit = match t[split..].trim() {
+        "" | "b" => 1.0,
+        "k" | "kb" => 1024.0,
+        "m" | "mb" => 1024.0 * 1024.0,
+        "g" | "gb" => 1024.0 * 1024.0 * 1024.0,
+        "t" | "tb" => 1024.0f64.powi(4),
+        _ => return None,
+    };
+    Some((number * unit) as u64)
+}
+
+/// `2026-01-31` as unix seconds at local midnight.
+fn parse_date(text: &str) -> Option<i64> {
+    use chrono::TimeZone;
+    let date = chrono::NaiveDate::parse_from_str(text.trim(), "%Y-%m-%d").ok()?;
+    let midnight = date.and_hms_opt(0, 0, 0)?;
+    chrono::Local.from_local_datetime(&midnight).single().map(|t| t.timestamp())
+}
+
+impl Query {
+    pub fn parse(input: &str) -> Query {
+        use chrono::TimeZone;
+        let now = chrono::Local::now();
+        let today = now.date_naive().and_hms_opt(0, 0, 0).and_then(|m| chrono::Local.from_local_datetime(&m).single());
+        let today = today.map(|t| t.timestamp()).unwrap_or_else(|| now.timestamp());
+        const DAY: i64 = 86_400;
+
+        let mut words: Vec<&str> = Vec::new();
+        let mut filters = Vec::new();
+        for token in input.split_whitespace() {
+            let parsed = token.split_once(':').and_then(|(key, value)| {
+                let value_lower = value.to_ascii_lowercase();
+                match key.to_ascii_lowercase().as_str() {
+                    "size" => {
+                        if let Some(v) = value.strip_prefix('>') {
+                            parse_size(v).map(Filter::SizeAtLeast)
+                        } else if let Some(v) = value.strip_prefix('<') {
+                            parse_size(v).map(Filter::SizeAtMost)
+                        } else {
+                            None
+                        }
+                    }
+                    "type" | "kind" => match value_lower.as_str() {
+                        "image" | "images" | "picture" | "pictures" | "photo" => Some(Filter::Kind(Kind::Image)),
+                        "video" | "videos" => Some(Filter::Kind(Kind::Video)),
+                        "audio" | "music" => Some(Filter::Kind(Kind::Audio)),
+                        "doc" | "docs" | "document" | "documents" => Some(Filter::Kind(Kind::Doc)),
+                        "archive" | "archives" | "zip" => Some(Filter::Kind(Kind::Archive)),
+                        "code" => Some(Filter::Kind(Kind::Code)),
+                        "text" => Some(Filter::Kind(Kind::Text)),
+                        "app" | "apps" | "program" => Some(Filter::Kind(Kind::Exec)),
+                        "folder" | "folders" | "dir" => Some(Filter::Kind(Kind::Folder)),
+                        "file" | "files" => Some(Filter::File),
+                        _ => None,
+                    },
+                    "ext" => {
+                        let list: Vec<String> = value_lower.split(',').map(|x| x.trim_start_matches('.').to_string()).filter(|x| !x.is_empty()).collect();
+                        (!list.is_empty()).then_some(Filter::Ext(list))
+                    }
+                    "modified" | "date" => match value_lower.as_str() {
+                        "today" => Some(Filter::ModifiedAfter(today)),
+                        "yesterday" => Some(Filter::ModifiedAfter(today - DAY)),
+                        "week" => Some(Filter::ModifiedAfter(today - 7 * DAY)),
+                        "month" => Some(Filter::ModifiedAfter(today - 31 * DAY)),
+                        "year" => Some(Filter::ModifiedAfter(today - 365 * DAY)),
+                        _ => {
+                            if let Some(v) = value.strip_prefix('>') {
+                                parse_date(v).map(Filter::ModifiedAfter)
+                            } else if let Some(v) = value.strip_prefix('<') {
+                                parse_date(v).map(Filter::ModifiedBefore)
+                            } else {
+                                None
+                            }
+                        }
+                    },
+                    _ => None,
+                }
+            });
+            match parsed {
+                Some(filter) => filters.push(filter),
+                None => words.push(token),
+            }
+        }
+        let text = words.join(" ");
+        Query { name: Matcher::new(&text), text, filters }
+    }
+
+    /// Nothing typed at all (not even a filter).
+    pub fn is_empty(&self) -> bool {
+        self.name.is_empty() && self.filters.is_empty()
+    }
+
+
+    /// Checks the filters only (the name is matched separately, before the
+    /// cost of looking up a file's details is paid).
+    pub fn filters_match(&self, e: &Entry) -> bool {
+        self.filters.iter().all(|f| match f {
+            Filter::SizeAtLeast(n) => !e.is_dir() && e.size >= *n,
+            Filter::SizeAtMost(n) => !e.is_dir() && e.size <= *n,
+            Filter::Kind(kind) => kind_of(e) == *kind,
+            Filter::File => !e.is_dir(),
+            Filter::Ext(list) => !e.is_dir() && list.iter().any(|x| x.eq_ignore_ascii_case(e.ext())),
+            Filter::ModifiedAfter(t) => e.modified != NO_TIME && e.modified >= *t,
+            Filter::ModifiedBefore(t) => e.modified != NO_TIME && e.modified < *t,
+        })
+    }
+
+    pub fn matches(&self, e: &Entry) -> bool {
+        self.name.matches(e.fname()) && self.filters_match(e)
+    }
+}
 // ---------------------------------------------------------------------------
 // Formatting
 // ---------------------------------------------------------------------------
@@ -528,7 +687,7 @@ pub fn fmt_duration(d: std::time::Duration) -> String {
 }
 
 /// Broad category of a file, used for icon colour.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Kind {
     Folder,
     Drive,
@@ -640,6 +799,40 @@ pub fn type_name(e: &Entry) -> Cow<'static, str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn search_filters() {
+        let file = |name: &str, size: u64, modified: i64| Entry::new(name.to_string(), size, modified, 0);
+        let folder = Entry::new("Photos".to_string(), 0, 0, F_DIR);
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_secs() as i64;
+
+        // Words and filters together: both must hold.
+        let q = Query::parse("report size:>1mb");
+        assert_eq!(q.text.trim(), "report");
+        assert!(q.matches(&file("Report 2026.pdf", 5 << 20, now)));
+        assert!(!q.matches(&file("Report 2026.pdf", 10, now)));
+        assert!(!q.matches(&file("notes.pdf", 5 << 20, now)));
+
+        // Filters alone.
+        let q = Query::parse("size:<500kb");
+        assert!(q.matches(&file("a.bin", 499 * 1024, now)) && !q.matches(&file("a.bin", 501 * 1024, now)));
+        let q = Query::parse("ext:jpg,png");
+        assert!(q.matches(&file("a.JPG", 1, now)) && q.matches(&file("b.png", 1, now)) && !q.matches(&file("c.gif", 1, now)));
+        let q = Query::parse("type:image");
+        assert!(q.matches(&file("a.webp", 1, now)) && !q.matches(&file("a.txt", 1, now)));
+        assert!(Query::parse("type:folder").matches(&folder) && !Query::parse("type:file").matches(&folder));
+
+        // Dates: "today" takes something from a minute ago, not from last year.
+        let q = Query::parse("modified:today");
+        assert!(q.matches(&file("a", 1, now - 60)) && !q.matches(&file("a", 1, now - 400 * 86_400)));
+        let q = Query::parse("modified:<2001-01-01");
+        assert!(q.matches(&file("a", 1, 946_684_800)) && !q.matches(&file("a", 1, now)));
+
+        // Nothing typed matches everything; an unknown filter is just a word to look for.
+        assert!(Query::parse("  ").is_empty());
+        assert!(!Query::parse("colour:red").matches(&file("a.txt", 1, now)));
+        assert!(Query::parse("colour:red").matches(&file("colour:red.txt", 1, now)));
+    }
 
     #[test]
     fn natural_order() {

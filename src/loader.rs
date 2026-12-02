@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 use eframe::egui::Context;
 use ignore::{WalkBuilder, WalkState};
 
-use crate::fsx::{self, Entry, F_DIR, F_HIDDEN, F_SYMLINK, Matcher, NO_TIME};
+use crate::fsx::{self, Entry, F_DIR, F_HIDDEN, F_SYMLINK, NO_TIME};
+use crate::index::Index;
 
 pub const MAX_SEARCH_RESULTS: usize = 200_000;
 
@@ -45,6 +46,11 @@ pub fn list(path: PathBuf, ctx: Context) -> Load {
                 #[cfg(windows)]
                 let _ = tx.send(Msg::Chunk(crate::platform::drive_entries()));
                 Ok(())
+            } else if let Some((file, inner)) = crate::arcview::locate(&path) {
+                // A folder inside an archive: listed from its table of contents.
+                crate::arcview::entries(&file, &inner).map(|batch| {
+                    let _ = tx.send(Msg::Chunk(batch));
+                })
             } else {
                 fsx::list_dir(&path, &flag, &mut |batch| {
                     let _ = tx.send(Msg::Chunk(batch));
@@ -152,14 +158,15 @@ pub fn search(root: PathBuf, query: String, show_hidden: bool, inside_files: boo
         .name("search".into())
         .spawn(move || {
             let t0 = Instant::now();
-            let matcher = Matcher::new(&query);
+            // "report size:>1mb type:doc": words for the name plus filters.
+            let query = Arc::new(fsx::Query::parse(&query));
             // For a search inside files: the text to look for, lower-cased.
-            let needle: Arc<[u8]> = query.trim().to_lowercase().into_bytes().into();
+            let needle: Arc<[u8]> = query.text.trim().to_lowercase().into_bytes().into();
             let found = Arc::new(AtomicUsize::new(0));
             let truncated = Arc::new(AtomicBool::new(false));
             walker(&root, show_hidden).run(|| {
                 let mut out = Flusher { buf: Vec::new(), last: Instant::now(), tx: tx.clone(), ctx: ctx.clone() };
-                let (flag, matcher, root, needle) = (flag.clone(), matcher.clone(), root.clone(), needle.clone());
+                let (flag, query, root, needle) = (flag.clone(), query.clone(), root.clone(), needle.clone());
                 let (found, truncated) = (found.clone(), truncated.clone());
                 Box::new(move |res| {
                     if flag.load(Ordering::Relaxed) {
@@ -170,13 +177,9 @@ pub fn search(root: PathBuf, query: String, show_hidden: bool, inside_files: boo
                         return WalkState::Continue;
                     }
                     let name = d.file_name().to_string_lossy();
-                    let hit = if inside_files { file_contains(&d, &needle) } else { matcher.matches(&name) };
-                    if !hit {
+                    // Cheapest test first: the name. (A search inside files takes every name.)
+                    if !inside_files && !query.name.matches(&name) {
                         return WalkState::Continue;
-                    }
-                    if found.fetch_add(1, Ordering::Relaxed) >= MAX_SEARCH_RESULTS {
-                        truncated.store(true, Ordering::Relaxed);
-                        return WalkState::Quit;
                     }
                     let Ok(rel) = d.path().strip_prefix(&root) else { return WalkState::Continue };
                     let rel = rel.to_string_lossy().into_owned();
@@ -201,6 +204,14 @@ pub fn search(root: PathBuf, query: String, show_hidden: bool, inside_files: boo
                     }
                     let mut e = Entry::new(rel, size, modified, flags);
                     e.name_start = name_start;
+                    // Then the filters, and only last the costly look inside the file.
+                    if !query.filters_match(&e) || (inside_files && !file_contains(&d, &needle)) {
+                        return WalkState::Continue;
+                    }
+                    if found.fetch_add(1, Ordering::Relaxed) >= MAX_SEARCH_RESULTS {
+                        truncated.store(true, Ordering::Relaxed);
+                        return WalkState::Quit;
+                    }
                     out.push(e);
                     WalkState::Continue
                 })
@@ -214,6 +225,83 @@ pub fn search(root: PathBuf, query: String, show_hidden: bool, inside_files: boo
         })
         .expect("spawn search thread");
     Load { rx, cancel }
+}
+
+/// The most a search of the whole computer shows; the index ranks the best matches first.
+pub const MAX_INDEX_RESULTS: usize = 5_000;
+
+/// Name search over the whole computer, answered from the index instead of
+/// the disk. Result entries carry their full path in `Entry::name`.
+pub fn search_index(index: Index, query: String, show_hidden: bool, ctx: Context) -> Load {
+    use rayon::prelude::*;
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    std::thread::Builder::new()
+        .name("search".into())
+        .spawn(move || {
+            // The very first scan of the disks may still be running.
+            while !index.built() {
+                if flag.load(Ordering::Relaxed) {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(40));
+            }
+            let t0 = Instant::now();
+            let query = fsx::Query::parse(&query);
+            // Filters alone ("size:>1gb") look at every name.
+            let words = if query.text.trim().is_empty() { "*" } else { query.text.trim() };
+            let hits = index.search(words, MAX_INDEX_RESULTS);
+            let truncated = hits.len() >= MAX_INDEX_RESULTS;
+            // The index only knows names; sizes and dates are read for the few hits.
+            let entries: Vec<Entry> = hits
+                .par_iter()
+                .filter_map(|hit| {
+                    if flag.load(Ordering::Relaxed) {
+                        return None;
+                    }
+                    let md = std::fs::symlink_metadata(&hit.path).ok()?; // gone since it was indexed
+                    let full = hit.path.to_string_lossy().into_owned();
+                    let name_len = hit.path.file_name().map_or(full.len(), |n| n.to_string_lossy().len());
+                    let mut flags = 0u8;
+                    if md.is_dir() {
+                        flags |= F_DIR;
+                    }
+                    if md.file_type().is_symlink() {
+                        flags |= F_SYMLINK;
+                    }
+                    if metadata_hidden(&md, &full[full.len() - name_len.min(full.len())..]) {
+                        flags |= F_HIDDEN;
+                    }
+                    if !show_hidden && flags & F_HIDDEN != 0 {
+                        return None;
+                    }
+                    let size = if md.is_dir() { 0 } else { md.len() };
+                    let name_start = (full.len() - name_len.min(full.len())) as u32;
+                    let mut e = Entry::new(full, size, unix_mtime(&md), flags);
+                    e.name_start = name_start;
+                    query.filters_match(&e).then_some(e)
+                })
+                .collect();
+            if !flag.load(Ordering::Relaxed) {
+                let _ = tx.send(Msg::Chunk(entries));
+                let _ = tx.send(Msg::Done { error: None, elapsed: t0.elapsed(), truncated });
+                ctx.request_repaint();
+            }
+        })
+        .expect("spawn search thread");
+    Load { rx, cancel }
+}
+
+#[cfg(windows)]
+fn metadata_hidden(md: &std::fs::Metadata, _name: &str) -> bool {
+    use std::os::windows::fs::MetadataExt;
+    md.file_attributes() & 0x2 != 0
+}
+
+#[cfg(unix)]
+fn metadata_hidden(_md: &std::fs::Metadata, name: &str) -> bool {
+    name.starts_with('.')
 }
 
 pub fn unix_mtime(md: &std::fs::Metadata) -> i64 {

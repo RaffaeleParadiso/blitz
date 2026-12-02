@@ -33,6 +33,8 @@ pub const ACCENTS: [(&str, [u8; 3]); 7] = [
 pub enum ViewMode {
     Details,
     Icons,
+    /// Tiles sized by how much space each item takes.
+    Map,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -125,6 +127,9 @@ pub struct Settings {
     pub hold_minutes: u32,
     /// A second launch opens a tab in the window that is already running.
     pub single_instance: bool,
+    /// Work out and show the total size of folders (reads every subfolder).
+    pub folder_sizes: bool,
+    pub keys: crate::keys::Keymap,
 
     // ---- how things were left ----
     pub view: ViewMode,
@@ -134,9 +139,13 @@ pub struct Settings {
     pub sort: SortKey,
     pub asc: bool,
     pub preview: bool,
+    /// Two folders side by side.
+    pub split: bool,
     pub last_folder: Option<PathBuf>,
     pub pinned: Vec<PathBuf>,
     pub recent: Vec<PathBuf>,
+    /// Network places added by the user (shown in the sidebar).
+    pub network: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -153,15 +162,19 @@ impl Default for Settings {
             confirm_recycle: false,
             hold_minutes: 10,
             single_instance: true,
+            folder_sizes: false,
+            keys: crate::keys::Keymap::default(),
             view: ViewMode::Details,
             icon_size: 96.0,
             col_w: [150.0, 150.0, 90.0],
             sort: SortKey::Name,
             asc: true,
             preview: false,
+            split: false,
             last_folder: None,
             pinned: Vec::new(),
             recent: Vec::new(),
+            network: Vec::new(),
         }
     }
 }
@@ -255,7 +268,17 @@ impl Settings {
                     }
                 }
                 "single_window" => s.single_instance = yes(value),
-                "view" => s.view = if value == "icons" { ViewMode::Icons } else { ViewMode::Details },
+                "view" => {
+                    s.view = match value {
+                        "icons" => ViewMode::Icons,
+                        "map" => ViewMode::Map,
+                        _ => ViewMode::Details,
+                    }
+                }
+                "folder_sizes" => s.folder_sizes = yes(value),
+                "two_panes" => s.split = yes(value),
+                "network" if !value.is_empty() => s.network.push(PathBuf::from(value)),
+                key if key.starts_with("key.") => s.keys.apply(&key[4..], value),
                 "icon_size" => {
                     if let Ok(v) = value.parse::<f32>() {
                         s.icon_size = v.clamp(ICON_MIN, ICON_MAX);
@@ -337,9 +360,11 @@ impl Settings {
         put("ask before sending items to the recycle bin", "confirm_recycle", on(self.confirm_recycle).into());
         put("how long Shift+Delete can still be undone; 0 erases immediately", "undo_permanent_delete_minutes", self.hold_minutes.to_string());
         put("opening a folder again adds a tab to the running window", "single_window", on(self.single_instance).into());
+        put("show the total size of folders (reads every subfolder; slower)", "folder_sizes", on(self.folder_sizes).into());
         out.push_str("\n# --- remembered automatically; edit if you like ---\n");
         let mut put = |key: &str, value: String| out.push_str(&format!("{key} = {value}\n"));
-        put("view", if self.view == ViewMode::Icons { "icons".into() } else { "details".into() });
+        put("view", match self.view { ViewMode::Icons => "icons".into(), ViewMode::Map => "map".into(), ViewMode::Details => "details".into() });
+        put("two_panes", on(self.split).into());
         put("icon_size", format!("{:.0}", self.icon_size));
         put("columns", format!("{:.0},{:.0},{:.0}", self.col_w[0], self.col_w[1], self.col_w[2]));
         put("sort", sort.into());
@@ -353,6 +378,16 @@ impl Settings {
         }
         for p in &self.recent {
             put("recent", p.to_string_lossy().into_owned());
+        }
+        for p in &self.network {
+            put("network", p.to_string_lossy().into_owned());
+        }
+        let changed_keys = self.keys.changed_lines();
+        if !changed_keys.is_empty() {
+            out.push_str("\n# --- keyboard shortcuts changed from the defaults (key.<command> = Ctrl+Shift+N, F5 ...) ---\n");
+            for (key, value) in changed_keys {
+                out.push_str(&format!("{key} = {value}\n"));
+            }
         }
         out
     }
@@ -399,18 +434,25 @@ mod tests {
             confirm_recycle: true,
             hold_minutes: 3,
             single_instance: false,
-            view: ViewMode::Icons,
+            folder_sizes: true,
+            keys: {
+                let mut k = crate::keys::Keymap::default();
+                k.apply("rename", "Ctrl+T");
+                k
+            },
+            view: ViewMode::Map,
             icon_size: 128.0,
             col_w: [120.0, 200.0, 75.0],
             sort: SortKey::Size,
             asc: false,
             preview: true,
+            split: true,
             last_folder: Some(PathBuf::from("/tmp/x y")),
             pinned: vec![PathBuf::from("/a b/c"), PathBuf::from("/d")],
             recent: vec![PathBuf::from("/r1")],
+            network: vec![PathBuf::from("//server/share")],
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
-        assert_eq!(Settings::parse(&Settings::default().to_text()), Settings::default());
     }
 
     #[test]

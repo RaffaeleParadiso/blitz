@@ -1,0 +1,4 @@
+# The shell scripts and the desktop entry must keep Unix line endings even
+# when the repository is checked out on Windows (WSL reads them from /mnt/c).
+*.sh      text eol=lf
+*.desktop text eol=lf

@@ -23,6 +23,7 @@ pub enum Glyph {
     Grid,
     Gear,
     Panel,
+    Split,
 }
 
 struct Grid {
@@ -119,6 +120,10 @@ pub fn glyph(p: &Painter, glyph: Glyph, rect: Rect, color: Color32) {
         Glyph::Panel => {
             p.rect_stroke(g.r(2.0, 3.0, 14.0, 13.0), 1.5 * g.s, Stroke::new(g.w(1.3), color), StrokeKind::Inside);
             p.rect_filled(g.r(9.5, 4.2, 12.8, 11.8), 0.6 * g.s, color);
+        }
+        Glyph::Split => {
+            p.rect_stroke(g.r(1.5, 3.0, 7.3, 13.0), 1.2 * g.s, Stroke::new(g.w(1.3), color), StrokeKind::Inside);
+            p.rect_stroke(g.r(8.7, 3.0, 14.5, 13.0), 1.2 * g.s, Stroke::new(g.w(1.3), color), StrokeKind::Inside);
         }
         Glyph::Grid => {
             for (x, y) in [(2.5, 2.5), (9.0, 2.5), (2.5, 9.0), (9.0, 9.0)] {
@@ -238,6 +243,7 @@ pub fn place(p: &Painter, icon: PlaceIcon, rect: Rect, color: Color32, accent: C
             p.add(Shape::line(arc(&g, 11.4, 8.0, 6.7, 120.0, 240.0), st));
         }
         PlaceIcon::Folder => folder(p, &g, Color32::from_rgb(0xD9, 0x9A, 0x1E), Color32::from_rgb(0xF6, 0xC4, 0x4F)),
+        PlaceIcon::Cloud => cloud(p, &g, st),
         PlaceIcon::Linux => {
             p.rect_stroke(g.r(1.5, 2.8, 14.5, 13.2), 1.6 * g.s, st, StrokeKind::Inside);
             poly(p, &g, &[(4.2, 6.0), (6.8, 8.0), (4.2, 10.0)], Stroke::new(g.w(1.3), accent));
@@ -258,4 +264,34 @@ pub fn centered(rect: Rect, size: f32) -> Rect {
     let c = rect.center();
     let min = pos2((c.x - size / 2.0).round(), (c.y - size / 2.0).round());
     Rect::from_min_size(min, vec2(size, size))
+}
+
+/// The colour that stands for a kind of file (size map tiles, type bands).
+pub fn kind_color(kind: Kind, dark: bool) -> Color32 {
+    match kind {
+        Kind::Folder | Kind::Drive => Color32::from_rgb(0xE8, 0xB0, 0x38),
+        Kind::Image => Color32::from_rgb(0x3F, 0xB9, 0x8A),
+        Kind::Video => Color32::from_rgb(0xD6, 0x5A, 0x8C),
+        Kind::Audio => Color32::from_rgb(0xB0, 0x6C, 0xE0),
+        Kind::Archive => Color32::from_rgb(0xD9, 0x9A, 0x1E),
+        Kind::Code => Color32::from_rgb(0x4C, 0x8D, 0xF6),
+        Kind::Doc => Color32::from_rgb(0xE0, 0x5A, 0x4B),
+        Kind::Exec => Color32::from_rgb(0x2F, 0xA9, 0xC9),
+        Kind::Text | Kind::Other => Color32::from_gray(if dark { 150 } else { 135 }),
+    }
+}
+
+fn cloud(p: &Painter, g: &Grid, stroke: Stroke) {
+    // Three bumps over a flat base.
+    let mut outline = arc(g, 5.0, 9.6, 2.9, 90.0, 270.0);
+    outline.extend(arc(g, 7.6, 6.9, 3.1, 200.0, 330.0));
+    outline.extend(arc(g, 11.2, 9.4, 3.1, 275.0, 450.0));
+    p.add(Shape::closed_line(outline, stroke));
+}
+
+/// A small cloud mark for files that are stored online and not downloaded.
+pub fn online_badge(p: &Painter, corner: Rect, color: Color32, backdrop: Color32) {
+    p.circle_filled(corner.center(), corner.width() * 0.62, backdrop);
+    let g = Grid::new(corner);
+    cloud(p, &g, Stroke::new(g.w(1.6), color));
 }
