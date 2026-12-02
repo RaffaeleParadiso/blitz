@@ -22,6 +22,7 @@ pub enum PlaceIcon {
     Removable,
     Network,
     Linux,
+    Folder,
 }
 
 #[derive(Clone, Debug)]
@@ -314,6 +315,24 @@ fn open_via_windows(path: &Path) -> bool {
         return false;
     }
     Command::new("explorer.exe").arg(win).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
+}
+
+/// Shows the system's "Open with" chooser for a file.
+pub fn open_with(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        std::process::Command::new("rundll32.exe")
+            .arg("shell32.dll,OpenAs_RunDLL")
+            .arg(path)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not show the Open with dialog: {e}"))
+    }
+    #[cfg(unix)]
+    {
+        let _ = path;
+        Err("Open with is not available on this system yet.".to_string())
+    }
 }
 
 /// Opens a terminal in `dir`.

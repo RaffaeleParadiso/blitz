@@ -3,7 +3,7 @@
 //! Usage: `blitz [FOLDER]`
 //!   --bench FOLDER        time the directory lister and exit
 //!   --dark | --light      force a theme (default: follow the system)
-//!   --fresh               ignore and do not save remembered settings
+//!   --fresh               ignore and do not save remembered settings (and always a new window)
 //!   --at X,Y  --size W,H  window position and size, in points
 //!   --wayland             (Linux) native Wayland window; files cannot be dragged out
 //!   --screenshot FILE     self-test: run the scripted steps, save a PNG, exit
@@ -11,18 +11,23 @@
 //!            --drag X,Y X,Y  --press X,Y  --move X,Y  --release X,Y
 //!            --key ctrl+shift+n  --type TEXT  --wait FRAMES  --shot FILE
 //!            --select N  --filter TEXT  --deep  --props  --rename  --hidden  --resize W,H
+//!            --do compress|extract|pin|preview|settings|search-inside
 //!     (--persist makes a scripted run load and save its own settings file)
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
+mod archive;
 mod fonts;
 mod fsx;
 mod history;
 mod icons;
+mod instance;
 mod loader;
 mod ops;
 mod platform;
+mod preview;
+mod rename;
 mod settings;
 mod tab;
 mod thumbs;
@@ -75,6 +80,7 @@ fn main() -> eframe::Result {
             "--props" => opts.hooks.push(Hook::Props),
             "--rename" => opts.hooks.push(Hook::Rename),
             "--hidden" => opts.hooks.push(Hook::Hidden),
+            "--do" => opts.hooks.push(Hook::Do(args.next().unwrap_or_default())),
             "--persist" => opts.persist = true,
             "--fresh" => opts.fresh = true,
             "--at" => place = args.next().and_then(|s| parse_pos(&s)),
@@ -134,17 +140,25 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    // One window: if Blitz is already running, give it the folder and leave.
+    if !opts.selftest() && !opts.fresh {
+        let one_window = settings::Settings::file_path(opts.profile())
+            .and_then(|p| settings::Settings::load(&p))
+            .is_none_or(|s| s.single_instance);
+        if one_window {
+            if instance::hand_over(opts.start.as_deref()) {
+                return Ok(());
+            }
+            opts.incoming = instance::listen();
+        }
+    }
+
     // Window size and position, panel widths and our own settings are kept
     // in one file under the user's data folder. Scripted runs use a separate
     // file (and only touch it with --persist) so they never disturb real use.
     let selftest = opts.selftest();
     let remember = opts.persist || !(selftest || opts.fresh);
-    let app_id = match (selftest || opts.fresh, opts.persist) {
-        (false, _) => "blitz",
-        (true, true) => "blitz-selftest",
-        // Never written, so nothing is ever read back either.
-        (true, false) => "blitz-scratch",
-    };
+    let app_id = opts.profile();
     let size = size.unwrap_or(egui::pos2(1120.0, 720.0));
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("Blitz")

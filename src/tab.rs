@@ -94,6 +94,8 @@ pub struct Tab {
     /// `Some(query)` while the list shows recursive search results.
     pub search: Option<String>,
     search_hidden: bool,
+    /// The current search looks inside files rather than at names.
+    pub search_inside: bool,
 
     /// Keyboard cursor and range-selection anchor, as indices into `view`.
     pub focus: Option<usize>,
@@ -138,6 +140,7 @@ impl Tab {
             filter: String::new(),
             search: None,
             search_hidden: false,
+            search_inside: false,
             focus: None,
             anchor: None,
             sel_count: 0,
@@ -277,7 +280,7 @@ impl Tab {
     /// Reloads the current folder (or re-runs the search) without flicker.
     pub fn refresh(&mut self, ctx: &Context) {
         if let Some(q) = self.search.clone() {
-            self.run_search(q, ctx, self.search_hidden);
+            self.run_search(q, ctx, self.search_hidden, self.search_inside);
             return;
         }
         self.swap = !self.entries.is_empty() && self.error.is_none();
@@ -296,7 +299,7 @@ impl Tab {
     // -------------------------------- search --------------------------------
 
     /// Searches the current folder and everything below it for the filter text.
-    pub fn start_search(&mut self, ctx: &Context, show_hidden: bool) {
+    pub fn start_search(&mut self, ctx: &Context, show_hidden: bool, inside_files: bool) {
         let query = self.filter.trim().to_string();
         if query.is_empty() || self.path.as_os_str().is_empty() {
             return;
@@ -304,10 +307,11 @@ impl Tab {
         if self.search.is_none() && self.stash.is_none() && !self.loading && self.error.is_none() {
             self.stash = Some(std::mem::take(&mut self.entries));
         }
-        self.run_search(query, ctx, show_hidden);
+        self.run_search(query, ctx, show_hidden, inside_files);
     }
 
-    fn run_search(&mut self, query: String, ctx: &Context, show_hidden: bool) {
+    fn run_search(&mut self, query: String, ctx: &Context, show_hidden: bool, inside_files: bool) {
+        self.search_inside = inside_files;
         self.search_hidden = show_hidden;
         self.entries = Vec::new();
         self.view.clear();
@@ -323,7 +327,7 @@ impl Tab {
         self.loading = true;
         self.load_started = Instant::now();
         // Hidden folders are only descended into when hidden files are shown.
-        self.load = Some(loader::search(self.path.clone(), query.clone(), show_hidden, ctx.clone()));
+        self.load = Some(loader::search(self.path.clone(), query.clone(), show_hidden, inside_files, ctx.clone()));
         self.search = Some(query);
     }
 
@@ -638,6 +642,11 @@ impl Tab {
     }
 
     /// Type-to-jump: focus the next item whose name starts with what was typed.
+    /// True while a type-to-jump word is being typed (so Space belongs to it).
+    pub fn typing_ahead(&self) -> bool {
+        !self.typeahead.is_empty() && self.typeahead_at.elapsed() < Duration::from_millis(900)
+    }
+
     pub fn type_ahead(&mut self, text: &str) {
         if self.view.is_empty() {
             return;

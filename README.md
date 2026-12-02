@@ -42,9 +42,41 @@ Tabs, back / forward / up with history, breadcrumb address bar (click to type a 
 - **Name clashes ask first.** When a copy, move or drop meets an existing name you choose: Replace (files are swapped, folders merged), Skip, Keep both (the new item gets a number), or Cancel. Duplicating inside one folder just makes "name - Copy".
 - **Undo and redo.** Ctrl+Z / Ctrl+Y cover rename, move, copy, new folder / file, delete to the recycle bin, and replace. The last 50 steps are remembered across restarts. Undo never overwrites: if something else has taken the old name, it stops and says so.
 - **Even "delete permanently" can be undone for a while.** Shift+Del skips the recycle bin, but the items (and any file you chose to replace) wait in a private holding folder for 10 minutes or until Blitz closes, whichever comes first; then they are erased. This only works for files on the same drive as your user profile. On other drives a permanent delete is immediate and final, and Blitz says so.
-- **Remembers how you left it.** Window size and position, sidebar width, view, icon size, column widths, sort order and the hidden-files setting are restored on the next start.
+- **Preview pane.** Space (or Alt+P) opens a side pane showing the selected file: a large picture for images, videos and PDFs, the beginning of a text file, or how many items a folder holds.
+- **Pinned and recent folders.** Right-click any folder and choose "Pin to sidebar"; the folders you visited last are listed under Recent.
+- **Real file icons and "Open with"** (Windows). Each file type shows its own system icon, and the right-click menu offers the system's "Open with" chooser. On Linux the drawn icons are used.
+- **Archives.** "Extract here" unpacks zip, tar and tar.gz / tgz files into a new folder; "Compress to zip" packs the selection. Both can be undone.
+- **Rename many at once.** Select several items and press F2: type a pattern such as `Trip {n:3}` (`{name}` is the old name, `{n}` a running number), optionally with find and replace, and check the preview before applying. One Ctrl+Z undoes the whole batch.
+- **Search inside files.** In the search box, Enter searches subfolders by name and Ctrl+Enter searches the text inside files (binary files and files over 16 MB are skipped).
+- **One window.** Opening another folder while Blitz is running adds a tab to the existing window instead of starting a second one (can be switched off).
+- **Remembers how you left it.** Window size and position, sidebar width, view, icon size, column widths, sort order, pinned folders and the preview pane are restored on the next start.
 
-### Linux notes
+## Settings
+
+Press Ctrl+, (or the gear button) for the settings screen: theme, accent colour, row height, interface size, date format, the start folder, hidden files, recycle-bin confirmation, how long a permanent delete stays undoable, and the one-window behaviour. Changes apply immediately.
+
+Everything is stored in one plain-text file that you can also edit by hand (then use "Reload from file" in the settings screen, or restart):
+
+| System | Settings file |
+| --- | --- |
+| Windows | `%APPDATA%\blitz\settings.conf` |
+| Linux | `~/.config/blitz/settings.conf` |
+
+```
+theme = dark
+# a named colour, or any colour as #rrggbb
+accent = teal
+row_height = compact
+interface_size = 110
+date_format = day_first
+# home, last, or a folder
+start_in = D:\Projects
+pin = D:\Projects\website
+```
+
+Window geometry and the undo history are kept separately in `app.ron` under `%APPDATA%\blitz\data` (Windows) or `~/.local/share/blitz` (Linux). Nothing is stored in the program file itself. `blitz --fresh` starts with default settings and saves nothing.
+
+## Linux notes
 
 Blitz runs as an X11 application whenever an X server is available (that includes XWayland on Wayland desktops, and WSLg), because that is the only way this kind of window can start a file drag to other applications. `blitz --wayland` gives a native Wayland window instead, without drag-out. Under WSLg, drags reach other Linux apps but not Windows apps.
 
@@ -70,22 +102,27 @@ Blitz runs as an X11 application whenever an X server is available (that include
 | Alt+Enter | Properties |
 | F5 | Refresh |
 | Middle-click a folder | Open in a new tab |
+| Space, Alt+P | Show or hide the preview pane |
+| Ctrl+, | Settings |
+| Ctrl+Enter in the search box | Search inside files |
 | R / S / K in the name-clash dialog | Replace / skip / keep both |
 
 ## Roadmap
 
-Planned next, roughly in this order:
+Done so far from the earlier plan: preview pane, pinned and recent folders, real icons and "Open with" on Windows, one window, zip / tar archives, bulk rename, search inside files, and the settings screen.
 
-1. **Everyday use.** A preview pane (Space to peek at an image, text file, PDF or video frame). Pinned folders and recent places in the sidebar. Real file-type icons and an "Open with" menu. A single running instance, with an option to make Blitz the default folder handler.
-2. **Power tools.** Open and create archives (zip, 7z, tar). Bulk rename with patterns and numbering. A split, two-pane view. Search inside files, with size / date / type filters. A folder-size column and a disk-usage map.
+Still planned, roughly in this order:
+
+1. **Everyday use.** Make Blitz the default folder handler (optional). Real icons and "Open with" on Linux. Looking inside archives like folders, and 7z / rar.
+2. **Power tools.** A split, two-pane view. Size / date / type filters for search. A folder-size column and a disk-usage map.
 3. **Bigger operations.** A transfer window with speed, time left and pause; per-file choices on a name clash (compare sizes and dates); verify after copy.
 4. **Instant search.** An index of the whole drive, kept current from the file system's change journal, so any file name is found as you type.
-5. **Reach.** Network locations (SMB, SFTP), cloud-folder sync status, a settings screen with custom shortcuts and themes, translations, installers and automatic updates.
+5. **Reach.** Network locations (SMB, SFTP), cloud-folder sync status, custom keyboard shortcuts, translations, installers and automatic updates.
 
 Known gaps today: drag-out needs X11 on Linux (native Wayland support depends on the windowing library), documents other than PDF only get a thumbnail on Windows when a preview handler is installed, and held deletes do not work across drives.
 
 ## Tests
 
-`cargo test` covers sorting, matching, path handling, settings, the undo history file, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, the holding area, undo and redo), recycle-and-restore, and the data handed to other applications during a drag.
+`cargo test` covers sorting, matching, path handling, the settings file, the undo history file, bulk-rename patterns, archives, text detection for previews, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, the holding area, undo and redo), recycle-and-restore, and the data handed to other applications during a drag.
 
 The UI can be driven by script and checked from screenshots; see the options at the top of `src/main.rs`. `tools/xfake` is a small helper that performs a real mouse drag between two windows on an X server, used to test drag-out on Linux.

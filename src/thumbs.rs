@@ -47,6 +47,15 @@ struct Slot {
 struct Job {
     path: PathBuf,
     stamp: Stamp,
+    /// For a file-type icon rather than a thumbnail: its cache key and pixel size.
+    icon: Option<(String, u32)>,
+}
+
+struct Done {
+    path: PathBuf,
+    stamp: Stamp,
+    icon: Option<String>,
+    texture: Option<TextureHandle>,
 }
 
 struct Shared {
@@ -56,9 +65,11 @@ struct Shared {
 
 pub struct Thumbs {
     slots: HashMap<PathBuf, Slot>,
+    /// System icons, shared by every file of a type ("s:txt", "l:pdf", or a path for programs).
+    icons: HashMap<String, State>,
     shared: Arc<Shared>,
-    tx: Sender<(PathBuf, Stamp, Option<TextureHandle>)>,
-    rx: Receiver<(PathBuf, Stamp, Option<TextureHandle>)>,
+    tx: Sender<Done>,
+    rx: Receiver<Done>,
     workers_started: bool,
     frame: u64,
 }
@@ -74,6 +85,7 @@ impl Thumbs {
         let (tx, rx) = channel();
         Thumbs {
             slots: HashMap::new(),
+            icons: HashMap::new(),
             shared: Arc::new(Shared { stack: Mutex::new(Vec::new()), wake: Condvar::new() }),
             tx,
             rx,
@@ -85,13 +97,16 @@ impl Thumbs {
     /// Call once per frame: collects finished thumbnails and trims the cache.
     pub fn poll(&mut self) {
         self.frame += 1;
-        while let Ok((path, stamp, texture)) = self.rx.try_recv() {
-            if let Some(slot) = self.slots.get_mut(&path) {
-                if slot.stamp == stamp {
-                    slot.state = match texture {
-                        Some(t) => State::Ready(t),
-                        None => State::Failed,
-                    };
+        while let Ok(done) = self.rx.try_recv() {
+            let state = match done.texture {
+                Some(t) => State::Ready(t),
+                None => State::Failed,
+            };
+            if let Some(key) = done.icon {
+                self.icons.insert(key, state);
+            } else if let Some(slot) = self.slots.get_mut(&done.path) {
+                if slot.stamp == done.stamp {
+                    slot.state = state;
                 }
             }
         }
@@ -111,7 +126,7 @@ impl Thumbs {
         let fresh = self.slots.get(path).is_some_and(|s| s.stamp == stamp);
         if !fresh {
             self.slots.insert(path.to_path_buf(), Slot { stamp, state: State::Pending, last_used: frame });
-            self.request(path.to_path_buf(), stamp, ctx);
+            self.request(Job { path: path.to_path_buf(), stamp, icon: None }, ctx);
         }
         let slot = self.slots.get_mut(path)?;
         slot.last_used = frame;
@@ -121,7 +136,37 @@ impl Thumbs {
         }
     }
 
-    fn request(&mut self, path: PathBuf, stamp: Stamp, ctx: &Context) {
+    /// The system icon for a kind of file, if it has been fetched; otherwise
+    /// asks for it (once) and returns `None`. Files of one type share an
+    /// icon; programs and shortcuts each have their own.
+    pub fn icon(&mut self, ext: &str, large: bool, path: impl FnOnce() -> PathBuf, ctx: &Context) -> Option<&TextureHandle> {
+        const OWN_ICON: [&str; 8] = ["exe", "lnk", "ico", "url", "msi", "scr", "cur", "appref-ms"];
+        let lower = ext.to_ascii_lowercase();
+        let mut sample = None;
+        let mut path = Some(path);
+        let key = if OWN_ICON.contains(&lower.as_str()) {
+            let p = (path.take().expect("unused"))();
+            let key = format!("{}:{}", if large { 'L' } else { 'S' }, p.to_string_lossy());
+            sample = Some(p);
+            key
+        } else {
+            format!("{}:{lower}", if large { 'l' } else { 's' })
+        };
+        if !self.icons.contains_key(&key) {
+            if self.icons.len() > 4000 {
+                self.icons.retain(|_, s| matches!(s, State::Pending));
+            }
+            self.icons.insert(key.clone(), State::Pending);
+            let Some(path) = sample.or_else(|| path.take().map(|f| f())) else { return None };
+            self.request(Job { path, stamp: (0, 0), icon: Some((key.clone(), if large { 256 } else { 32 })) }, ctx);
+        }
+        match self.icons.get(&key) {
+            Some(State::Ready(texture)) => Some(texture),
+            _ => None,
+        }
+    }
+
+    fn request(&mut self, job: Job, ctx: &Context) {
         if !self.workers_started {
             self.workers_started = true;
             let n = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).saturating_sub(1).clamp(2, 8);
@@ -132,12 +177,16 @@ impl Thumbs {
         }
         let dropped = {
             let mut stack = self.shared.stack.lock().unwrap();
-            stack.push(Job { path, stamp });
+            stack.push(job);
             if stack.len() > MAX_QUEUED { Some(stack.remove(0)) } else { None }
         };
         // A dropped request is forgotten, so it is asked for again if it comes back into view.
         if let Some(old) = dropped {
-            if self.slots.get(&old.path).is_some_and(|s| matches!(s.state, State::Pending) && s.stamp == old.stamp) {
+            if old.icon.is_some() {
+                if let Some((key, _)) = &old.icon {
+                    self.icons.remove(key);
+                }
+            } else if self.slots.get(&old.path).is_some_and(|s| matches!(s.state, State::Pending) && s.stamp == old.stamp) {
                 self.slots.remove(&old.path);
             }
         }
@@ -145,7 +194,7 @@ impl Thumbs {
     }
 }
 
-fn worker(shared: Arc<Shared>, tx: Sender<(PathBuf, Stamp, Option<TextureHandle>)>, ctx: Context) {
+fn worker(shared: Arc<Shared>, tx: Sender<Done>, ctx: Context) {
     system::init_thread();
     loop {
         let job = {
@@ -157,9 +206,21 @@ fn worker(shared: Arc<Shared>, tx: Sender<(PathBuf, Stamp, Option<TextureHandle>
                 }
             }
         };
-        let texture = decode(&job.path)
-            .map(|image| ctx.load_texture(job.path.to_string_lossy(), image, TextureOptions::LINEAR));
-        if tx.send((job.path, job.stamp, texture)).is_err() {
+        let image = match &job.icon {
+            Some((_, px)) => {
+                // The shell's icon cache does not like being asked from many threads at once.
+                static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
+                let _turn = ONE_AT_A_TIME.lock().unwrap_or_else(|e| e.into_inner());
+                system::icon(&job.path, *px).or_else(|| {
+                    std::thread::sleep(std::time::Duration::from_millis(40));
+                    system::icon(&job.path, *px)
+                })
+            }
+            None => decode(&job.path),
+        };
+        let texture = image.map(|image| ctx.load_texture(job.path.to_string_lossy(), image, TextureOptions::LINEAR));
+        let done = Done { path: job.path, stamp: job.stamp, icon: job.icon.map(|(key, _)| key), texture };
+        if tx.send(done).is_err() {
             return;
         }
         ctx.request_repaint();
@@ -174,11 +235,22 @@ pub fn wanted(kind: Kind, ext: &str) -> bool {
 /// Produces the thumbnail for one file: our own decoder for common image
 /// formats, the operating system for everything else.
 pub fn decode(path: &Path) -> Option<ColorImage> {
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-    if supported(ext) { decode_image(path) } else { system::thumbnail(path) }
+    decode_at(path, THUMB_PX)
 }
 
-fn decode_image(path: &Path) -> Option<ColorImage> {
+/// Like [`decode`], at a chosen size (the preview pane asks for a large one).
+pub fn decode_at(path: &Path, max: u32) -> Option<ColorImage> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if supported(ext) { decode_image(path, max) } else { system::thumbnail(path, max) }
+}
+
+
+/// Prepares a thread of ours for the calls above.
+pub fn init_thread() {
+    system::init_thread();
+}
+
+fn decode_image(path: &Path, max: u32) -> Option<ColorImage> {
     use image::ImageDecoder;
 
     if std::fs::metadata(path).ok()?.len() > MAX_FILE_BYTES {
@@ -191,7 +263,7 @@ fn decode_image(path: &Path) -> Option<ColorImage> {
     let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder.orientation().ok();
     let image = image::DynamicImage::from_decoder(decoder).ok()?;
-    let mut small = shrink(image);
+    let mut small = shrink(image, max);
     // Photos are often stored sideways with a rotation note; honour it.
     if let Some(orientation) = orientation {
         small.apply_orientation(orientation);
@@ -199,8 +271,8 @@ fn decode_image(path: &Path) -> Option<ColorImage> {
     Some(to_color_image(small))
 }
 
-fn shrink(image: image::DynamicImage) -> image::DynamicImage {
-    if image.width() > THUMB_PX || image.height() > THUMB_PX { image.thumbnail(THUMB_PX, THUMB_PX) } else { image }
+fn shrink(image: image::DynamicImage, max: u32) -> image::DynamicImage {
+    if image.width() > max || image.height() > max { image.thumbnail(max, max) } else { image }
 }
 
 fn to_color_image(image: image::DynamicImage) -> ColorImage {
@@ -227,18 +299,22 @@ mod system {
         matches!(kind, Kind::Image | Kind::Video | Kind::Audio | Kind::Doc)
     }
 
-    pub fn thumbnail(path: &Path) -> Option<ColorImage> {
-        if let Some(image) = shell_thumbnail(path) {
+    pub fn icon(path: &Path, px: u32) -> Option<ColorImage> {
+        shell_image(path, px, true)
+    }
+
+    pub fn thumbnail(path: &Path, max: u32) -> Option<ColorImage> {
+        if let Some(image) = shell_image(path, max, false) {
             return Some(image);
         }
         // No thumbnail provider for PDFs is installed on most machines, but
         // Windows ships a PDF engine: render the first page with it.
         let is_pdf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-        if is_pdf { pdf_first_page(path) } else { None }
+        if is_pdf { pdf_first_page(path, max) } else { None }
     }
 
     /// Renders page one of a PDF with the system's own PDF engine.
-    fn pdf_first_page(path: &Path) -> Option<ColorImage> {
+    fn pdf_first_page(path: &Path, max: u32) -> Option<ColorImage> {
         use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
         use windows::Storage::StorageFile;
         use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
@@ -257,7 +333,7 @@ mod system {
             let document = PdfDocument::LoadFromFileAsync(&file).ok()?.join().ok()?;
             let page = document.GetPage(0).ok()?;
             let size = page.Size().ok()?;
-            let scale = THUMB_PX as f32 / size.Width.max(size.Height).max(1.0);
+            let scale = max as f32 / size.Width.max(size.Height).max(1.0);
             let options = PdfPageRenderOptions::new().ok()?;
             options.SetDestinationWidth((size.Width * scale).round().max(1.0) as u32).ok()?;
             options.SetDestinationHeight((size.Height * scale).round().max(1.0) as u32).ok()?;
@@ -272,10 +348,10 @@ mod system {
         };
         let bytes = std::thread::spawn(render).join().ok()??;
         let image = image::load_from_memory(&bytes).ok()?;
-        Some(to_color_image(shrink(image)))
+        Some(to_color_image(shrink(image, max)))
     }
 
-    fn shell_thumbnail(path: &Path) -> Option<ColorImage> {
+    fn shell_image(path: &Path, max: u32, icon_only: bool) -> Option<ColorImage> {
         use std::ffi::c_void;
         use windows::Win32::Foundation::SIZE;
         use windows::Win32::Graphics::Gdi::{
@@ -283,7 +359,7 @@ mod system {
             HGDIOBJ, ReleaseDC,
         };
         use windows::Win32::System::Com::IBindCtx;
-        use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_THUMBNAILONLY};
+        use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_ICONONLY, SIIGBF_THUMBNAILONLY};
         use windows::core::HSTRING;
 
         // SAFETY: the bitmap handle is owned by us and deleted before returning;
@@ -291,9 +367,9 @@ mod system {
         unsafe {
             let factory: IShellItemImageFactory =
                 SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None::<&IBindCtx>).ok()?;
-            let side = THUMB_PX as i32;
+            let side = max as i32;
             // THUMBNAILONLY: fail rather than hand back the file-type icon.
-            let bitmap = factory.GetImage(SIZE { cx: side, cy: side }, SIIGBF_THUMBNAILONLY).ok()?;
+            let bitmap = factory.GetImage(SIZE { cx: side, cy: side }, if icon_only { SIIGBF_ICONONLY } else { SIIGBF_THUMBNAILONLY }).ok()?;
             let handle = HGDIOBJ(bitmap.0);
 
             let mut info = BITMAP::default();
@@ -387,11 +463,16 @@ mod system {
         bytes.filter(|b| !b.is_empty())
     }
 
-    pub fn thumbnail(path: &Path) -> Option<ColorImage> {
+    pub fn icon(_path: &Path, _px: u32) -> Option<ColorImage> {
+        None
+    }
+
+    pub fn thumbnail(path: &Path, max: u32) -> Option<ColorImage> {
+        let side = max.to_string();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
         let bytes = if ext.eq_ignore_ascii_case("pdf") {
             let mut cmd = Command::new(tool("pdftoppm")?);
-            cmd.args(["-png", "-f", "1", "-l", "1", "-scale-to", "256"]).arg(path);
+            cmd.args(["-png", "-f", "1", "-l", "1", "-scale-to", &side]).arg(path);
             capture(cmd)?
         } else {
             let ffmpeg = tool("ffmpeg")?;
@@ -404,14 +485,14 @@ mod system {
                     cmd.args(["-ss", at]);
                 }
                 cmd.arg("-i").arg(path);
-                cmd.args(["-frames:v", "1", "-vf", "scale=256:256:force_original_aspect_ratio=decrease"]);
+                cmd.args(["-frames:v", "1", "-vf"]).arg(format!("scale={side}:{side}:force_original_aspect_ratio=decrease"));
                 cmd.args(["-f", "image2pipe", "-vcodec", "png", "pipe:1"]);
                 capture(cmd)
             };
             frame(Some("1")).or_else(|| frame(None))?
         };
         let image = image::load_from_memory(&bytes).ok()?;
-        Some(to_color_image(shrink(image)))
+        Some(to_color_image(shrink(image, max)))
     }
 }
 
@@ -445,3 +526,4 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }
+

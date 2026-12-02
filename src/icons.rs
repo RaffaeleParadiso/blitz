@@ -21,6 +21,8 @@ pub enum Glyph {
     SortDown,
     Eye,
     Grid,
+    Gear,
+    Panel,
 }
 
 struct Grid {
@@ -104,6 +106,19 @@ pub fn glyph(p: &Painter, glyph: Glyph, rect: Rect, color: Color32) {
             top.append(&mut bottom);
             p.add(Shape::closed_line(top, Stroke::new(g.w(1.3), color)));
             p.circle_filled(g.p(8.0, 8.0), 1.9 * g.s, color);
+        }
+        Glyph::Gear => {
+            p.circle_stroke(g.p(8.0, 8.0), 2.3 * g.s, st);
+            p.circle_stroke(g.p(8.0, 8.0), 5.0 * g.s, Stroke::new(g.w(1.3), color));
+            for k in 0..8 {
+                let a = (k as f32 * 45.0).to_radians();
+                let (c, s) = (a.cos(), a.sin());
+                poly(p, &g, &[(8.0 + 5.0 * c, 8.0 + 5.0 * s), (8.0 + 7.0 * c, 8.0 + 7.0 * s)], Stroke::new(g.w(1.8), color));
+            }
+        }
+        Glyph::Panel => {
+            p.rect_stroke(g.r(2.0, 3.0, 14.0, 13.0), 1.5 * g.s, Stroke::new(g.w(1.3), color), StrokeKind::Inside);
+            p.rect_filled(g.r(9.5, 4.2, 12.8, 11.8), 0.6 * g.s, color);
         }
         Glyph::Grid => {
             for (x, y) in [(2.5, 2.5), (9.0, 2.5), (2.5, 9.0), (9.0, 9.0)] {
@@ -222,6 +237,7 @@ pub fn place(p: &Painter, icon: PlaceIcon, rect: Rect, color: Color32, accent: C
             p.add(Shape::line(arc(&g, 4.6, 8.0, 6.7, -60.0, 60.0), st));
             p.add(Shape::line(arc(&g, 11.4, 8.0, 6.7, 120.0, 240.0), st));
         }
+        PlaceIcon::Folder => folder(p, &g, Color32::from_rgb(0xD9, 0x9A, 0x1E), Color32::from_rgb(0xF6, 0xC4, 0x4F)),
         PlaceIcon::Linux => {
             p.rect_stroke(g.r(1.5, 2.8, 14.5, 13.2), 1.6 * g.s, st, StrokeKind::Inside);
             poly(p, &g, &[(4.2, 6.0), (6.8, 8.0), (4.2, 10.0)], Stroke::new(g.w(1.3), accent));

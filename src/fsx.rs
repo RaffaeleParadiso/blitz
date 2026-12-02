@@ -421,7 +421,7 @@ impl Matcher {
 }
 
 /// `needle` must already be lowercase.
-fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
+pub fn contains_ascii_ci(hay: &[u8], needle: &[u8]) -> bool {
     if needle.len() > hay.len() {
         return false;
     }
@@ -509,7 +509,7 @@ pub fn fmt_time(unix: i64) -> String {
         return String::new();
     }
     match chrono::Local.timestamp_opt(unix, 0).single() {
-        Some(t) => t.format("%Y-%m-%d  %H:%M").to_string(),
+        Some(t) => t.format(crate::settings::DateStyle::current().pattern()).to_string(),
         None => String::new(),
     }
 }

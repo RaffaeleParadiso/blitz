@@ -9,10 +9,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, Context, Event, Id, Key, PointerButton, Theme, ViewportCommand};
+use eframe::egui::{self, Color32, Context, Event, Id, Key, PointerButton, ViewportCommand};
 
 use crate::fsx::{self, NEED_WIDE_FONTS, SortKey};
 use crate::settings::{self, Settings, ViewMode};
+use crate::preview::Preview;
 use crate::thumbs::Thumbs;
 use crate::loader::{self, SizeJob};
 use crate::history::{self, Step};
@@ -44,7 +45,9 @@ pub struct Pal {
 }
 
 impl Pal {
-    pub fn new(dark: bool) -> Self {
+    pub fn new(dark: bool, accent: [u8; 3]) -> Self {
+        let accent = Color32::from_rgb(accent[0], accent[1], accent[2]);
+        let mix = |a: Color32, b: Color32, t: f32| a.lerp_to_gamma(b, t);
         if dark {
             Pal {
                 dark,
@@ -56,8 +59,8 @@ impl Pal {
                 text: Color32::from_rgb(0xE4, 0xE5, 0xE9),
                 dim: Color32::from_rgb(0x9C, 0x9E, 0xA8),
                 faint: Color32::from_rgb(0x5C, 0x5E, 0x66),
-                accent: Color32::from_rgb(0x5B, 0x9C, 0xFF),
-                sel: Color32::from_rgb(0x2A, 0x3F, 0x63),
+                accent: mix(accent, Color32::WHITE, 0.22),
+                sel: mix(Color32::from_rgb(0x1B, 0x1C, 0x1F), accent, 0.34),
                 hover: Color32::from_rgb(0x2A, 0x2B, 0x30),
                 error: Color32::from_rgb(0xF0, 0x7A, 0x6E),
             }
@@ -72,16 +75,16 @@ impl Pal {
                 text: Color32::from_rgb(0x1D, 0x1E, 0x22),
                 dim: Color32::from_rgb(0x66, 0x69, 0x73),
                 faint: Color32::from_rgb(0xB4, 0xB7, 0xBF),
-                accent: Color32::from_rgb(0x16, 0x68, 0xDC),
-                sel: Color32::from_rgb(0xD3, 0xE5, 0xFD),
+                accent: mix(accent, Color32::BLACK, 0.12),
+                sel: mix(Color32::WHITE, accent, 0.20),
                 hover: Color32::from_rgb(0xEC, 0xEE, 0xF2),
                 error: Color32::from_rgb(0xC6, 0x3B, 0x2E),
             }
         }
     }
 
-    pub fn of(ctx: &Context) -> Self {
-        Self::new(ctx.style().visuals.dark_mode)
+    pub fn of(ctx: &Context, accent: [u8; 3]) -> Self {
+        Self::new(ctx.style().visuals.dark_mode, accent)
     }
 }
 
@@ -105,7 +108,7 @@ pub enum Action {
     Cut,
     Paste,
     Delete { permanent: bool },
-    ConfirmedDelete(Vec<PathBuf>),
+    ConfirmedDelete { paths: Vec<PathBuf>, permanent: bool },
     Rename,
     CommitRename(String),
     CancelRename,
@@ -119,7 +122,8 @@ pub enum Action {
     EditAddress,
     FocusSearch,
     FilterChanged,
-    DeepSearch,
+    /// Search below the current folder: by name, or (true) inside files.
+    DeepSearch(bool),
     ClearSearch,
     Sort(SortKey),
     CloseDialog,
@@ -127,6 +131,22 @@ pub enum Action {
     SetView(ViewMode),
     Undo,
     Redo,
+    OpenSettings,
+    /// A value in the settings screen changed: restyle and save.
+    SettingsChanged,
+    ReloadSettings,
+    ResetSettings,
+    /// Opens the settings file (false) or its folder (true) outside the app.
+    RevealSettings(bool),
+    TogglePin(PathBuf),
+    TogglePreview,
+    ApplyBulkRename,
+    /// Unpack the selected archives here.
+    Extract,
+    /// Pack the selection into a zip file here.
+    Compress,
+    /// Let the user pick the program to open a file with.
+    OpenWith(PathBuf),
     /// The answer to "these names already exist"; `None` cancels the operation.
     AnswerClash(Option<Clash>),
     /// Files dragged inside the window were dropped on a folder.
@@ -147,12 +167,12 @@ enum Record {
     New(&'static str),
     /// Undoing this step; when it works, the step becomes redoable.
     Undo(Step),
+    /// Carrying out a prepared step for the first time (bulk rename).
+    Do(Step),
     /// Redoing this step; when it works, the step becomes undoable again.
     Redo(Step),
 }
 
-/// How long a permanent delete (or a replaced file) can still be undone.
-const HOLD_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// Files being dragged with the mouse inside the window.
 pub struct DragState {
@@ -177,9 +197,12 @@ pub struct Props {
 }
 
 pub enum Dialog {
-    ConfirmDelete(Vec<PathBuf>),
+    ConfirmDelete { paths: Vec<PathBuf>, permanent: bool },
+    Settings,
     Properties(Props),
     Errors { title: String, lines: Vec<String> },
+    /// Renaming several items from a pattern.
+    BulkRename { paths: Vec<PathBuf>, names: Vec<String>, pattern: String, find: String, replace: String, focus: bool },
     /// A copy or move met existing names and is waiting for a decision.
     Clash { job: u64, names: Vec<String>, moving: bool },
 }
@@ -223,6 +246,8 @@ pub enum Hook {
     Wait(u32),
     Shot(PathBuf),
     Resize(f32, f32),
+    /// A named action, for things that otherwise need a menu click.
+    Do(String),
 }
 
 /// Input events to feed into one frame.
@@ -239,6 +264,8 @@ pub struct Options {
     pub hooks: Vec<Hook>,
     /// Ignore saved settings and do not save any (a throwaway window).
     pub fresh: bool,
+    /// Folders that later launches ask this window to open.
+    pub incoming: Option<Receiver<PathBuf>>,
     /// Load and save settings even though this is a scripted run.
     pub persist: bool,
 }
@@ -248,6 +275,16 @@ impl Options {
     /// otherwise, from the saved settings.
     pub fn selftest(&self) -> bool {
         self.screenshot.is_some() || !self.hooks.is_empty()
+    }
+
+    /// Name of the folder that holds this run's settings and window state.
+    pub fn profile(&self) -> &'static str {
+        match (self.selftest() || self.fresh, self.persist) {
+            (false, _) => "blitz",
+            (true, true) => "blitz-selftest",
+            // Never written, so nothing is ever read back either.
+            (true, false) => "blitz-scratch",
+        }
     }
 }
 
@@ -262,7 +299,13 @@ pub struct App {
     pub active: usize,
     next_tab_id: u64,
     cache: DirCache,
-    pub show_hidden: bool,
+    /// Everything configurable; mirrored in the settings file.
+    pub settings: Settings,
+    pub settings_path: Option<PathBuf>,
+    /// What the settings file last contained, to save only real changes.
+    saved_settings: String,
+    /// The start-folder text being edited in the settings screen.
+    pub start_folder_text: String,
 
     pub side: Sidebar,
     side_tx: Sender<SidebarMsg>,
@@ -285,11 +328,8 @@ pub struct App {
     pub address_edit: Option<String>,
     pub address_focus: bool,
     pub focus_search: bool,
-    /// Widths of the Date, Type and Size columns.
-    pub col_w: [f32; 3],
-    pub view_mode: ViewMode,
-    pub icon_size: f32,
     pub thumbs: Thumbs,
+    pub preview: Preview,
     pub band: Option<Band>,
     pub drag: Option<DragState>,
     /// What was last handed to the OS as a drag, to recognise it coming back.
@@ -303,6 +343,8 @@ pub struct App {
     holding: Option<PathBuf>,
     pub selftest: bool,
     persist: bool,
+    /// --dark / --light on the command line wins over the setting for this run.
+    forced_theme: Option<bool>,
 
     watch_tx: Sender<Option<PathBuf>>,
     watched: Option<PathBuf>,
@@ -317,6 +359,7 @@ pub struct App {
     inject: std::collections::VecDeque<Injected>,
     pending_shot: Option<PathBuf>,
     shot: Option<Shot>,
+    incoming: Option<Receiver<PathBuf>>,
 }
 
 pub fn address_id() -> Id {
@@ -325,23 +368,48 @@ pub fn address_id() -> Id {
 pub fn search_id() -> Id {
     Id::new("blitz-search")
 }
+pub fn start_folder_id() -> Id {
+    Id::new("blitz-start-folder")
+}
+pub fn bulk_id(field: u8) -> Id {
+    Id::new(("blitz-bulk", field))
+}
 pub fn rename_id() -> Id {
     Id::new("blitz-rename")
 }
 
+/// The ids of every text field in the app. Keyboard focus is only ever left
+/// on one of these; anything else is driven by shortcuts.
+pub fn is_text_id(id: Id) -> bool {
+    id == address_id() || id == search_id() || id == rename_id() || id == start_folder_id() || (0..3).any(|f| id == bulk_id(f))
+}
+
+/// Applies the look-and-feel settings: theme, accent colour, interface size, date style.
+fn apply_look(ctx: &Context, settings: &Settings, forced_theme: Option<bool>) {
+    use egui::ThemePreference;
+    view::setup_style(ctx, settings.accent);
+    let theme = match (forced_theme, settings.theme) {
+        (Some(true), _) | (None, settings::ThemeChoice::Dark) => ThemePreference::Dark,
+        (Some(false), _) | (None, settings::ThemeChoice::Light) => ThemePreference::Light,
+        (None, settings::ThemeChoice::System) => ThemePreference::System,
+    };
+    ctx.set_theme(theme);
+    if (ctx.zoom_factor() - settings.zoom).abs() > 0.001 {
+        ctx.set_zoom_factor(settings.zoom);
+    }
+    settings.date.make_current();
+}
+
 /// True while one of our text fields has keyboard focus.
 pub fn text_focused(ctx: &Context) -> bool {
-    ctx.memory(|m| m.focused()).is_some_and(|id| id == address_id() || id == search_id() || id == rename_id())
+    ctx.memory(|m| m.focused()).is_some_and(is_text_id)
 }
 
 impl App {
     pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> Self {
         let ctx = &cc.egui_ctx;
-        view::setup_style(ctx);
         fonts::install_base(ctx);
-        if let Some(dark) = opts.dark {
-            ctx.set_theme(if dark { Theme::Dark } else { Theme::Light });
-        }
+        crate::instance::set_waker(ctx);
 
         let (side_tx, side_rx) = channel();
         platform::scan_sidebar(side_tx.clone(), ctx.clone());
@@ -351,22 +419,44 @@ impl App {
 
         let selftest = opts.selftest();
         let persist = opts.persist || !(selftest || opts.fresh);
-        let saved = if persist { cc.storage.and_then(|s| s.get_string(settings::STORAGE_KEY)) } else { None };
-        let prefs = saved.map(|text| Settings::parse(&text)).unwrap_or_default();
+        // The settings file; scripted runs get their own so they never touch the real one.
+        let settings_path = Settings::file_path(opts.profile());
+        let prefs = match &settings_path {
+            Some(path) if persist => Settings::load(path)
+                // Before there was a settings file, a few options lived in the window-state file.
+                .or_else(|| cc.storage.and_then(|s| s.get_string("blitz-settings")).map(|t| Settings::parse(&t)))
+                .unwrap_or_default(),
+            _ => Settings::default(),
+        };
+        let saved_settings = prefs.to_text();
+        let start_folder_text = match &prefs.start {
+            settings::StartIn::Folder(p) => p.to_string_lossy().into_owned(),
+            _ => String::new(),
+        };
         let past = if persist { cc.storage.and_then(|s| s.get_string(history::STORAGE_KEY)) } else { None };
         let (undo, redo) = past.map(|text| history::parse(&text)).unwrap_or_default();
         let holding = prepare_holding(selftest || opts.fresh);
 
+        apply_look(ctx, &prefs, opts.dark);
+
         let mut cache = DirCache::default();
-        let start = opts.start.unwrap_or_else(platform::home_dir);
+        let start = opts.start.unwrap_or_else(|| match &prefs.start {
+            settings::StartIn::Folder(p) if p.is_dir() => p.clone(),
+            settings::StartIn::Last => prefs.last_folder.clone().filter(|p| p.is_dir()).unwrap_or_else(platform::home_dir),
+            _ => platform::home_dir(),
+        });
         let first = Tab::new(1, start, (prefs.sort, prefs.asc), &mut cache, ctx);
+        let forced_theme = opts.dark;
 
         App {
             tabs: vec![first],
             active: 0,
             next_tab_id: 2,
             cache,
-            show_hidden: prefs.show_hidden,
+            settings: prefs,
+            settings_path,
+            saved_settings,
+            start_folder_text,
             side: Sidebar::default(),
             side_tx,
             side_rx,
@@ -383,10 +473,8 @@ impl App {
             address_edit: None,
             address_focus: false,
             focus_search: false,
-            col_w: prefs.col_w,
-            view_mode: prefs.view,
-            icon_size: prefs.icon_size,
             thumbs: Thumbs::new(),
+            preview: Preview::new(),
             band: None,
             drag: None,
             last_drag_out: None,
@@ -397,6 +485,7 @@ impl App {
             holding,
             selftest,
             persist,
+            forced_theme,
             watch_tx,
             watched: None,
             fs_dirty,
@@ -409,6 +498,7 @@ impl App {
             inject: Default::default(),
             pending_shot: None,
             shot: opts.screenshot.map(|path| Shot { path, settle: 0, requested: false }),
+            incoming: opts.incoming,
         }
     }
 
@@ -416,15 +506,57 @@ impl App {
         &self.tabs[self.active]
     }
 
-    fn settings(&self) -> Settings {
-        Settings {
-            show_hidden: self.show_hidden,
-            col_w: self.col_w,
-            view: self.view_mode,
-            icon_size: self.icon_size,
-            sort: self.tab().sort,
-            asc: self.tab().asc,
+    /// Writes the settings file if anything changed since it was last written.
+    pub fn save_settings(&mut self) {
+        self.settings.sort = self.tab().sort;
+        self.settings.asc = self.tab().asc;
+        let here = self.tab().path.clone();
+        self.settings.last_folder = Some(here).filter(|p| !p.as_os_str().is_empty());
+        if !self.persist {
+            return;
         }
+        let text = self.settings.to_text();
+        if text == self.saved_settings {
+            return;
+        }
+        if let Some(path) = &self.settings_path {
+            if self.settings.save(path).is_ok() {
+                self.saved_settings = text;
+            }
+        }
+    }
+
+    /// Applies a change made in the settings screen: restyle and save.
+    pub fn settings_changed(&mut self, ctx: &Context) {
+        apply_look(ctx, &self.settings, self.forced_theme);
+        let hidden = self.settings.show_hidden;
+        for tab in &mut self.tabs {
+            tab.refilter(hidden);
+        }
+        self.save_settings();
+    }
+
+    /// Re-reads the settings file after it was edited by hand.
+    fn reload_settings(&mut self, ctx: &Context) {
+        let loaded = self.settings_path.as_deref().and_then(Settings::load);
+        match loaded {
+            Some(fresh) => {
+                self.saved_settings = fresh.to_text();
+                self.start_folder_text = match &fresh.start {
+                    settings::StartIn::Folder(p) => p.to_string_lossy().into_owned(),
+                    _ => String::new(),
+                };
+                self.settings = fresh;
+                self.settings_changed(ctx);
+                self.say("Settings reloaded from the file");
+            }
+            None => self.complain("The settings file could not be read."),
+        }
+    }
+
+    /// How long a permanent delete stays undoable (zero: not at all).
+    fn hold_for(&self) -> Duration {
+        Duration::from_secs(self.settings.hold_minutes as u64 * 60)
     }
 
     /// What Ctrl+Z would undo, for the menu.
@@ -469,17 +601,18 @@ impl App {
     /// Held items are only kept for a while: after that the delete is final.
     fn expire_held(&mut self, ctx: &Context) {
         let mut next: Option<Duration> = None;
+        let hold = self.hold_for();
         for stack in [0, 1] {
             let steps = if stack == 0 { &mut self.undo } else { &mut self.redo };
             let mut expired = Vec::new();
             let mut i = 0;
             while i < steps.len() {
                 let age = steps[i].at.elapsed();
-                if steps[i].staged && age >= HOLD_FOR {
+                if steps[i].staged && age >= hold {
                     expired.push(steps.remove(i));
                 } else {
                     if steps[i].staged {
-                        let left = HOLD_FOR - age;
+                        let left = hold - age;
                         next = Some(next.map_or(left, |n| n.min(left)));
                     }
                     i += 1;
@@ -495,8 +628,8 @@ impl App {
     }
 
     fn set_view(&mut self, mode: ViewMode) {
-        if self.view_mode != mode {
-            self.view_mode = mode;
+        if self.settings.view != mode {
+            self.settings.view = mode;
             self.band = None;
             for tab in &mut self.tabs {
                 // Row heights differ between the views: keep the cursor in sight.
@@ -533,11 +666,19 @@ impl App {
                 }
             }
         }
+        // Another launch asked this window to open a folder.
+        let asked: Vec<PathBuf> = self.incoming.as_ref().map(|rx| rx.try_iter().collect()).unwrap_or_default();
+        for folder in asked {
+            let folder = if folder.as_os_str().is_empty() { platform::home_dir() } else { folder };
+            self.open_tab(folder, ctx);
+            ctx.send_viewport_cmd(ViewportCommand::Minimized(false));
+            ctx.send_viewport_cmd(ViewportCommand::Focus);
+        }
         while let Ok(note) = self.notes_rx.try_recv() {
             self.complain(note);
         }
 
-        let hidden = self.show_hidden;
+        let hidden = self.settings.show_hidden;
         for tab in &mut self.tabs {
             tab.poll(hidden);
         }
@@ -577,6 +718,9 @@ impl App {
         let want = Some(self.tab().path.clone()).filter(|p| !p.as_os_str().is_empty());
         if want != self.watched {
             let _ = self.watch_tx.send(want.clone());
+            if let Some(folder) = &want {
+                self.settings.visited(folder);
+            }
             self.watched = want;
             self.fs_dirty.store(false, Ordering::Relaxed);
             self.refresh_at = None;
@@ -623,6 +767,7 @@ impl App {
         let n = op.progress.done_items.load(Ordering::Relaxed);
         let clean = done.errors.is_empty();
         let items = |n: u64| format!("{} item{}", fsx::fmt_count(n), if n == 1 { "" } else { "s" });
+        let minutes = self.settings.hold_minutes;
 
         // Keep the history in step with what actually happened.
         let mut message = None;
@@ -636,8 +781,10 @@ impl App {
                 message = match op.title {
                     "Copying" if n > 0 => Some(format!("Copied {}", items(done.created.len() as u64))),
                     "Moving" if n > 0 => Some(format!("Moved {}", items(done.created.len() as u64))),
+                    "Extracting" if !done.created.is_empty() => Some(format!("Extracted to “{}”", done.created[0])),
+                    "Compressing" if !done.created.is_empty() => Some(format!("Created “{}”", done.created[0])),
                     "Deleting" if done.erased > 0 => Some(format!("Deleted {} for good (this drive has no undo)", items(done.erased))),
-                    "Deleting" if n > 0 => Some(format!("Deleted {}  ·  Ctrl+Z can still undo this for 10 minutes", items(n))),
+                    "Deleting" if n > 0 => Some(format!("Deleted {}  ·  Ctrl+Z can still undo this for {minutes} min", items(n))),
                     _ => None,
                 };
                 if done.skipped > 0 {
@@ -651,6 +798,12 @@ impl App {
                     self.redo.push(step);
                 } else {
                     self.discard(step);
+                }
+            }
+            Record::Do(step) => {
+                if clean && !done.cancelled {
+                    message = Some(format!("Done: {}", step.label));
+                    self.remember(step);
                 }
             }
             Record::Redo(step) => {
@@ -690,7 +843,7 @@ impl App {
         let typing = text_focused(ctx);
         let modal = self.dialog.is_some();
         let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
-        let hidden = self.show_hidden;
+        let hidden = self.settings.show_hidden;
 
         for ev in &events {
             match ev {
@@ -732,7 +885,7 @@ impl App {
                     }
                     // Shortcuts for the file list.
                     // In the icon view the arrows move through a grid.
-                    let grid = self.view_mode == ViewMode::Icons;
+                    let grid = self.settings.view == ViewMode::Icons;
                     let cols = if grid { self.grid_cols.max(1) } else { 1 };
                     let page = self.page_rows.max(1) * cols;
                     let tab = &mut self.tabs[self.active];
@@ -752,6 +905,7 @@ impl App {
                         Key::PageUp => tab.move_focus(cur.map_or(0, |f| f.saturating_sub(page)), shift, ctrl),
                         Key::Home => tab.move_focus(0, shift, ctrl),
                         Key::End => tab.move_focus(n.saturating_sub(1), shift, ctrl),
+                        Key::Space if !ctrl && !tab.typing_ahead() => actions.push(Action::TogglePreview),
                         Key::Space if ctrl => {
                             if let Some(f) = cur {
                                 tab.toggle(f);
@@ -765,6 +919,8 @@ impl App {
                         Key::A if ctrl => actions.push(Action::SelectAll),
                         Key::N if ctrl && shift => actions.push(Action::NewFolder),
                         Key::H if ctrl => actions.push(Action::ToggleHidden),
+                        Key::Comma if ctrl => actions.push(Action::OpenSettings),
+                        Key::P if alt => actions.push(Action::TogglePreview),
                         Key::Escape => {
                             if !tab.filter.is_empty() || tab.search.is_some() {
                                 actions.push(Action::ClearSearch);
@@ -818,17 +974,17 @@ impl App {
         // Ctrl + mouse wheel (or a pinch) resizes the icons, sliding between the two views.
         let zoom = ctx.input(|i| i.zoom_delta());
         if (zoom - 1.0).abs() > 0.001 && !modal {
-            match self.view_mode {
+            match self.settings.view {
                 ViewMode::Details if zoom > 1.0 => {
-                    self.icon_size = settings::ICON_MIN;
+                    self.settings.icon_size = settings::ICON_MIN;
                     self.set_view(ViewMode::Icons);
                 }
                 ViewMode::Icons => {
-                    let size = self.icon_size * zoom;
+                    let size = self.settings.icon_size * zoom;
                     if size < settings::ICON_MIN * 0.92 {
                         self.set_view(ViewMode::Details);
                     } else {
-                        self.icon_size = size.clamp(settings::ICON_MIN, settings::ICON_MAX);
+                        self.settings.icon_size = size.clamp(settings::ICON_MIN, settings::ICON_MAX);
                         let tab = &mut self.tabs[self.active];
                         tab.reveal_row = tab.focus;
                     }
@@ -862,7 +1018,7 @@ impl App {
     // ------------------------------------------------------------------
 
     fn apply(&mut self, action: Action, ctx: &Context) {
-        let hidden = self.show_hidden;
+        let hidden = self.settings.show_hidden;
         match action {
             Action::Navigate(path) => {
                 self.address_edit = None;
@@ -949,17 +1105,27 @@ impl App {
                 if paths.is_empty() || self.tab().path.as_os_str().is_empty() {
                     return;
                 }
-                if permanent {
-                    self.dialog = Some(Dialog::ConfirmDelete(paths));
+                if permanent || self.settings.confirm_recycle {
+                    self.dialog = Some(Dialog::ConfirmDelete { paths, permanent });
                 } else {
                     self.run_op(OpKind::Trash { paths }, ctx);
                 }
             }
-            Action::ConfirmedDelete(paths) => {
+            Action::ConfirmedDelete { paths, permanent } => {
                 self.dialog = None;
-                self.run_op(OpKind::Delete { paths }, ctx);
+                self.run_op(if permanent { OpKind::Delete { paths } } else { OpKind::Trash { paths } }, ctx);
             }
-            Action::Rename => self.tab_mut().begin_rename(),
+            Action::Rename => {
+                let tab = self.tab();
+                if tab.sel_count > 1 && !tab.path.as_os_str().is_empty() {
+                    let paths = tab.selected_paths();
+                    let names = paths.iter().map(|p| platform::display_name(p)).collect();
+                    self.dialog = Some(Dialog::BulkRename { paths, names, pattern: "{name}".to_string(), find: String::new(), replace: String::new(), focus: true });
+                } else {
+                    self.tab_mut().begin_rename();
+                }
+            }
+            Action::ApplyBulkRename => self.apply_bulk_rename(ctx),
             Action::CancelRename => self.tab_mut().rename = None,
             Action::CommitRename(new_name) => self.commit_rename(new_name, ctx),
             Action::NewFolder => self.create_item(true, ctx),
@@ -982,8 +1148,8 @@ impl App {
                 }
             }
             Action::ToggleHidden => {
-                self.show_hidden = !self.show_hidden;
-                let hidden = self.show_hidden;
+                self.settings.show_hidden = !self.settings.show_hidden;
+                let hidden = self.settings.show_hidden;
                 for tab in &mut self.tabs {
                     tab.refilter(hidden);
                 }
@@ -1004,7 +1170,7 @@ impl App {
                 }
                 tab.refilter(hidden);
             }
-            Action::DeepSearch => self.tabs[self.active].start_search(ctx, hidden),
+            Action::DeepSearch(inside) => self.tabs[self.active].start_search(ctx, hidden, inside),
             Action::ClearSearch => {
                 let tab = &mut self.tabs[self.active];
                 tab.filter.clear();
@@ -1034,6 +1200,59 @@ impl App {
                 }
             }
             Action::SetView(mode) => self.set_view(mode),
+            Action::OpenSettings => {
+                self.save_settings();
+                self.dialog = Some(Dialog::Settings);
+            }
+            Action::SettingsChanged => self.settings_changed(ctx),
+            Action::ReloadSettings => self.reload_settings(ctx),
+            Action::ResetSettings => {
+                // Keep what is not a preference: pins, recents and where things were left.
+                let keep = self.settings.clone();
+                self.settings = Settings { pinned: keep.pinned, recent: keep.recent, last_folder: keep.last_folder, ..Settings::default() };
+                self.start_folder_text.clear();
+                self.settings_changed(ctx);
+            }
+            Action::RevealSettings(folder) => {
+                self.save_settings();
+                if let Some(path) = self.settings_path.clone() {
+                    let target = if folder { path.parent().map(Path::to_path_buf).unwrap_or(path) } else { path };
+                    self.launch(target);
+                }
+            }
+            Action::TogglePin(folder) => {
+                self.settings.toggle_pin(&folder);
+                self.save_settings();
+            }
+            Action::Extract => {
+                let tab = self.tab();
+                let archives: Vec<PathBuf> = tab.selected_paths().into_iter().filter(|p| p.file_name().is_some_and(|n| crate::archive::format_of(&n.to_string_lossy()).is_some())).collect();
+                if !archives.is_empty() && !tab.path.as_os_str().is_empty() {
+                    let dest = if tab.search.is_some() { archives[0].parent().map(Path::to_path_buf).unwrap_or_else(|| tab.path.clone()) } else { tab.path.clone() };
+                    self.run_op(OpKind::Extract { archives, dest }, ctx);
+                }
+            }
+            Action::Compress => {
+                let tab = self.tab();
+                let sources = tab.selected_paths();
+                if sources.is_empty() || tab.path.as_os_str().is_empty() || tab.search.is_some() {
+                    return;
+                }
+                // One item: named after it. Several: named after the folder they are in.
+                let stem = if sources.len() == 1 { sources[0].file_stem() } else { tab.path.file_name() };
+                let stem = stem.map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Archive".to_string());
+                let target = ops::unique_name(&tab.path, &format!("{stem}.zip"), false);
+                self.run_op(OpKind::Compress { sources, target }, ctx);
+            }
+            Action::OpenWith(path) => {
+                if let Err(e) = platform::open_with(&path) {
+                    self.complain(e);
+                }
+            }
+            Action::TogglePreview => {
+                self.settings.preview = !self.settings.preview;
+                self.save_settings();
+            }
             Action::Undo => match self.undo.pop() {
                 Some(step) => {
                     let kind = OpKind::Replay { atoms: step.atoms.clone(), backward: true };
@@ -1075,7 +1294,7 @@ impl App {
     }
 
     fn open_row(&mut self, vi: usize, ctx: &Context) {
-        let hidden = self.show_hidden;
+        let hidden = self.settings.show_hidden;
         let path = self.tab().entry_path(vi);
         if self.tab().entry(vi).is_dir() {
             self.tabs[self.active].navigate(path, &mut self.cache, ctx, hidden);
@@ -1120,6 +1339,46 @@ impl App {
         });
     }
 
+    /// Carries out the rename planned in the bulk-rename dialog as one undoable step.
+    fn apply_bulk_rename(&mut self, ctx: &Context) {
+        let Some(Dialog::BulkRename { paths, names, pattern, find, replace, .. }) = self.dialog.take() else { return };
+        let planned = crate::rename::plan(&names, &pattern, &find, &replace);
+        if let Some(problem) = crate::rename::problem(&planned) {
+            self.complain(problem);
+            return;
+        }
+        let pairs: Vec<(PathBuf, PathBuf)> = paths
+            .iter()
+            .zip(&planned)
+            .map(|(old, name)| (old.clone(), old.with_file_name(name)))
+            .filter(|(old, new)| old != new)
+            .collect();
+        if pairs.is_empty() {
+            return;
+        }
+        // On Windows, names that differ only in case are the same file.
+        let key = |p: &Path| if cfg!(windows) { p.to_string_lossy().to_lowercase() } else { p.to_string_lossy().into_owned() };
+        let sources: HashSet<String> = pairs.iter().map(|(old, _)| key(old)).collect();
+        if let Some((_, taken)) = pairs.iter().find(|(_, new)| !sources.contains(&key(new)) && std::fs::symlink_metadata(new).is_ok()) {
+            self.complain(format!("“{}” already exists here.", platform::display_name(taken)));
+            return;
+        }
+        // If a new name is currently worn by another item being renamed
+        // (a.txt -> b.txt while b.txt -> c.txt), go through temporary names.
+        let chained = pairs.iter().any(|(_, new)| sources.contains(&key(new)));
+        let atoms: Vec<Atom> = if chained {
+            let stamp = std::process::id();
+            let temps: Vec<PathBuf> = pairs.iter().enumerate().map(|(i, (old, _))| old.with_file_name(format!(".blitz-rename-{stamp}-{i}"))).collect();
+            let out = pairs.iter().zip(&temps).map(|((old, _), temp)| Atom::Move(old.clone(), temp.clone()));
+            let back = pairs.iter().zip(&temps).map(|((_, new), temp)| Atom::Move(temp.clone(), new.clone()));
+            out.chain(back).collect()
+        } else {
+            pairs.iter().map(|(old, new)| Atom::Move(old.clone(), new.clone())).collect()
+        };
+        let step = Step::new(format!("rename of {}", history::count(pairs.len())), atoms.clone(), false);
+        self.start_job(OpKind::Replay { atoms, backward: false }, Record::Do(step), ctx);
+    }
+
     /// Starts an operation the user asked for; it lands in the undo history.
     fn run_op(&mut self, kind: OpKind, ctx: &Context) {
         let what = match &kind {
@@ -1127,6 +1386,8 @@ impl App {
             OpKind::Move { .. } => "move",
             OpKind::Trash { .. } => "delete",
             OpKind::Delete { .. } => "permanent delete",
+            OpKind::Extract { .. } => "extraction",
+            OpKind::Compress { .. } => "new archive",
             OpKind::Replay { .. } => "change",
         };
         self.start_job(kind, Record::New(what), ctx);
@@ -1135,7 +1396,9 @@ impl App {
     fn start_job(&mut self, kind: OpKind, record: Record, ctx: &Context) {
         let id = self.next_job_id;
         self.next_job_id += 1;
-        let run = ops::start(kind, self.holding.clone(), ctx.clone());
+        // With holding switched off in the settings, deletes and replaces are immediate.
+        let holding = self.holding.clone().filter(|_| self.settings.hold_minutes > 0);
+        let run = ops::start(kind, holding, ctx.clone());
         self.ops.push(Job { id, run, record });
     }
 
@@ -1195,7 +1458,7 @@ impl App {
     }
 
     fn commit_rename(&mut self, new_name: String, ctx: &Context) {
-        let hidden = self.show_hidden;
+        let hidden = self.settings.show_hidden;
         let Some(rename) = self.tab_mut().rename.take() else { return };
         let new_name = new_name.trim();
         let old_path = self.tab().path.join(&rename.original);
@@ -1319,7 +1582,7 @@ impl App {
         if self.busy() {
             return;
         }
-        let hidden = self.show_hidden;
+        let hidden = self.settings.show_hidden;
         let hook = self.hooks.remove(0);
         let frame = |events: Vec<Event>, modifiers: egui::Modifiers| Injected { events, modifiers };
         match hook {
@@ -1394,10 +1657,24 @@ impl App {
                 tab.filter = text;
                 tab.refilter(hidden);
             }
-            Hook::Deep => self.apply(Action::DeepSearch, ctx),
+            Hook::Deep => self.apply(Action::DeepSearch(false), ctx),
             Hook::Props => self.apply(Action::Properties, ctx),
             Hook::Rename => self.apply(Action::Rename, ctx),
             Hook::Hidden => self.apply(Action::ToggleHidden, ctx),
+            Hook::Do(name) => {
+                let action = match name.as_str() {
+                    "compress" => Some(Action::Compress),
+                    "extract" => Some(Action::Extract),
+                    "pin" => self.tab().single_selected().map(|vi| Action::TogglePin(self.tab().entry_path(vi))),
+                    "preview" => Some(Action::TogglePreview),
+                    "settings" => Some(Action::OpenSettings),
+                    "search-inside" => Some(Action::DeepSearch(true)),
+                    _ => None,
+                };
+                if let Some(action) = action {
+                    self.apply(action, ctx);
+                }
+            }
             Hook::Resize(w, h) => {
                 ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(w, h)));
                 for _ in 0..10 {
@@ -1520,7 +1797,7 @@ impl eframe::App for App {
     /// Called by the framework every 30 seconds and on exit.
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.persist {
-            storage.set_string(settings::STORAGE_KEY, self.settings().to_text());
+            self.save_settings();
             storage.set_string(history::STORAGE_KEY, history::to_text(&self.undo, &self.redo));
         }
     }
@@ -1559,7 +1836,7 @@ impl eframe::App for App {
         self.run_hooks(ctx);
         self.keyboard(ctx, &mut actions);
 
-        let pal = Pal::of(ctx);
+        let pal = Pal::of(ctx, self.settings.accent);
         view::draw(self, ctx, &pal, &mut actions);
 
         for action in actions {
@@ -1569,7 +1846,7 @@ impl eframe::App for App {
         // Keyboard focus only ever belongs to our text fields; everything
         // else is driven by the shortcuts above.
         if let Some(id) = ctx.memory(|m| m.focused()) {
-            if id != address_id() && id != search_id() && id != rename_id() {
+            if !is_text_id(id) {
                 ctx.memory_mut(|m| m.surrender_focus(id));
             }
         }

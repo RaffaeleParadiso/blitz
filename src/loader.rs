@@ -144,7 +144,7 @@ fn walker(root: &Path, show_hidden: bool) -> ignore::WalkParallel {
 
 /// Recursive name search below `root`, on all cores, streaming matches.
 /// Result entries carry their path relative to `root` in `Entry::name`.
-pub fn search(root: PathBuf, query: String, show_hidden: bool, ctx: Context) -> Load {
+pub fn search(root: PathBuf, query: String, show_hidden: bool, inside_files: bool, ctx: Context) -> Load {
     let (tx, rx) = channel();
     let cancel = Arc::new(AtomicBool::new(false));
     let flag = cancel.clone();
@@ -153,11 +153,13 @@ pub fn search(root: PathBuf, query: String, show_hidden: bool, ctx: Context) -> 
         .spawn(move || {
             let t0 = Instant::now();
             let matcher = Matcher::new(&query);
+            // For a search inside files: the text to look for, lower-cased.
+            let needle: Arc<[u8]> = query.trim().to_lowercase().into_bytes().into();
             let found = Arc::new(AtomicUsize::new(0));
             let truncated = Arc::new(AtomicBool::new(false));
             walker(&root, show_hidden).run(|| {
                 let mut out = Flusher { buf: Vec::new(), last: Instant::now(), tx: tx.clone(), ctx: ctx.clone() };
-                let (flag, matcher, root) = (flag.clone(), matcher.clone(), root.clone());
+                let (flag, matcher, root, needle) = (flag.clone(), matcher.clone(), root.clone(), needle.clone());
                 let (found, truncated) = (found.clone(), truncated.clone());
                 Box::new(move |res| {
                     if flag.load(Ordering::Relaxed) {
@@ -168,7 +170,8 @@ pub fn search(root: PathBuf, query: String, show_hidden: bool, ctx: Context) -> 
                         return WalkState::Continue;
                     }
                     let name = d.file_name().to_string_lossy();
-                    if !matcher.matches(&name) {
+                    let hit = if inside_files { file_contains(&d, &needle) } else { matcher.matches(&name) };
+                    if !hit {
                         return WalkState::Continue;
                     }
                     if found.fetch_add(1, Ordering::Relaxed) >= MAX_SEARCH_RESULTS {
@@ -284,4 +287,24 @@ pub fn measure(paths: Vec<PathBuf>, ctx: Context) -> Arc<SizeJob> {
         })
         .expect("spawn measure thread");
     job
+}
+
+/// Files larger than this are not searched for text.
+const MAX_TEXT_SEARCH: u64 = 16 * 1024 * 1024;
+
+/// True if the file is text and contains `needle` (already lower-case), ignoring case.
+fn file_contains(entry: &ignore::DirEntry, needle: &[u8]) -> bool {
+    if needle.is_empty() || !entry.file_type().is_some_and(|t| t.is_file()) {
+        return false;
+    }
+    match entry.metadata() {
+        Ok(md) if md.len() > 0 && md.len() <= MAX_TEXT_SEARCH => {}
+        _ => return false,
+    }
+    let Ok(bytes) = std::fs::read(entry.path()) else { return false };
+    // A zero byte near the start means a binary file: skip it.
+    if bytes[..bytes.len().min(4096)].contains(&0) {
+        return false;
+    }
+    fsx::contains_ascii_ci(&bytes, needle)
 }

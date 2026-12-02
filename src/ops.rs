@@ -48,6 +48,10 @@ pub enum OpKind {
     /// Delete without the recycle bin. Where a holding area is available the
     /// items wait there, so the delete can still be undone for a while.
     Delete { paths: Vec<PathBuf> },
+    /// Unpack each archive into a new folder beside it (in `dest`).
+    Extract { archives: Vec<PathBuf>, dest: PathBuf },
+    /// Pack `sources` into a new zip file at `target`.
+    Compress { sources: Vec<PathBuf>, target: PathBuf },
     /// Replay recorded atoms: forwards (redo) or backwards (undo).
     Replay { atoms: Vec<Atom>, backward: bool },
 }
@@ -59,6 +63,8 @@ impl OpKind {
             OpKind::Move { .. } => "Moving",
             OpKind::Trash { .. } => "Recycling",
             OpKind::Delete { .. } => "Deleting",
+            OpKind::Extract { .. } => "Extracting",
+            OpKind::Compress { .. } => "Compressing",
             OpKind::Replay { backward: true, .. } => "Undoing",
             OpKind::Replay { backward: false, .. } => "Redoing",
         }
@@ -109,7 +115,8 @@ pub fn start(kind: OpKind, holding: Option<PathBuf>, ctx: Context) -> Running {
     let (answer, answer_rx) = channel();
     let title = kind.title();
     let affects = match &kind {
-        OpKind::Copy { dest, .. } | OpKind::Move { dest, .. } => Some(dest.clone()),
+        OpKind::Copy { dest, .. } | OpKind::Move { dest, .. } | OpKind::Extract { dest, .. } => Some(dest.clone()),
+        OpKind::Compress { target, .. } => target.parent().map(Path::to_path_buf),
         OpKind::Trash { paths } | OpKind::Delete { paths } => paths.first().and_then(|p| p.parent()).map(Path::to_path_buf),
         OpKind::Replay { atoms, backward } => {
             let landing = |a: &Atom| match (a, backward) {
@@ -213,6 +220,41 @@ impl Worker {
                     }
                     self.tick();
                 }
+            }
+            OpKind::Extract { archives, dest } => {
+                for archive in archives {
+                    if self.cancelled() {
+                        break;
+                    }
+                    let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                    let target = unique_name(&dest, crate::archive::base_name(&name), false);
+                    match crate::archive::extract(&archive, &target, &self.p.cancel, &self.p.done_bytes) {
+                        Ok(()) => {
+                            if let Some(n) = target.file_name() {
+                                self.out.created.push(n.to_string_lossy().into_owned());
+                            }
+                            self.out.atoms.push(Atom::Create(target));
+                        }
+                        Err(e) => self.fail(&archive, e),
+                    }
+                    self.tick();
+                }
+            }
+            OpKind::Compress { sources, target } => {
+                self.p.total_bytes.store(total_size(&sources, &self.p.cancel), Ordering::Relaxed);
+                match crate::archive::compress(&sources, &target, &self.p.cancel, &self.p.done_bytes) {
+                    Ok(()) if !self.cancelled() => {
+                        if let Some(n) = target.file_name() {
+                            self.out.created.push(n.to_string_lossy().into_owned());
+                        }
+                        self.out.atoms.push(Atom::Create(target));
+                    }
+                    Ok(()) => {
+                        let _ = fs::remove_file(&target);
+                    }
+                    Err(e) => self.fail(&target, e),
+                }
+                self.tick();
             }
             OpKind::Replay { atoms, backward } => self.replay(atoms, backward),
         }

@@ -16,6 +16,9 @@ open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
 png = "0.18"
 rayon = "1.12.0"
 trash = "5.4.0"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+tar = "0.4.46"
+flate2 = "1.1.11"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console"] }
