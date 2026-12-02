@@ -116,7 +116,7 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(id: u64, path: PathBuf, cache: &mut DirCache, ctx: &Context) -> Self {
+    pub fn new(id: u64, path: PathBuf, sort: (SortKey, bool), cache: &mut DirCache, ctx: &Context) -> Self {
         let mut tab = Tab {
             id,
             path: PathBuf::new(),
@@ -133,8 +133,8 @@ impl Tab {
             truncated: false,
             history: vec![Hist { path: path.clone(), scroll: 0.0 }],
             hist_pos: 0,
-            sort: SortKey::Name,
-            asc: true,
+            sort: sort.0,
+            asc: sort.1,
             filter: String::new(),
             search: None,
             search_hidden: false,
@@ -579,6 +579,19 @@ impl Tab {
             for i in lo..=hi.min(self.view.len() - 1) {
                 let ei = self.view[i] as usize;
                 self.entries[ei].selected = true;
+            }
+        }
+        self.recount();
+    }
+
+    /// Replaces the selection with the given view rows (box selection in the icon view).
+    pub fn select_indices(&mut self, rows: impl Iterator<Item = usize>, additive: bool) {
+        if !additive {
+            self.clear_selection();
+        }
+        for vi in rows {
+            if let Some(&ei) = self.view.get(vi) {
+                self.entries[ei as usize].selected = true;
             }
         }
         self.recount();

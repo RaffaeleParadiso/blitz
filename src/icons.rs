@@ -20,6 +20,7 @@ pub enum Glyph {
     SortUp,
     SortDown,
     Eye,
+    Grid,
 }
 
 struct Grid {
@@ -103,6 +104,11 @@ pub fn glyph(p: &Painter, glyph: Glyph, rect: Rect, color: Color32) {
             top.append(&mut bottom);
             p.add(Shape::closed_line(top, Stroke::new(g.w(1.3), color)));
             p.circle_filled(g.p(8.0, 8.0), 1.9 * g.s, color);
+        }
+        Glyph::Grid => {
+            for (x, y) in [(2.5, 2.5), (9.0, 2.5), (2.5, 9.0), (9.0, 9.0)] {
+                p.rect_stroke(g.r(x, y, x + 4.5, y + 4.5), 1.0 * g.s, Stroke::new(g.w(1.3), color), StrokeKind::Inside);
+            }
         }
     }
 }

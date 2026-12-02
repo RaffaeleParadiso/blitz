@@ -3,7 +3,7 @@
 //! `view.rs`.
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
@@ -12,8 +12,10 @@ use std::time::{Duration, Instant};
 use eframe::egui::{self, Color32, Context, Event, Id, Key, PointerButton, Theme, ViewportCommand};
 
 use crate::fsx::{self, NEED_WIDE_FONTS, SortKey};
+use crate::settings::{self, Settings, ViewMode};
+use crate::thumbs::Thumbs;
 use crate::loader::{self, SizeJob};
-use crate::ops::{self, OpKind};
+use crate::ops::{self, Note, OpKind};
 use crate::platform::{self, Place, SidebarMsg};
 use crate::tab::{DirCache, Tab};
 use crate::{fonts, view};
@@ -121,6 +123,50 @@ pub enum Action {
     Sort(SortKey),
     CloseDialog,
     CancelOp(usize),
+    SetView(ViewMode),
+    Undo,
+    /// Files dragged inside the window were dropped on a folder.
+    DropInto { sources: Vec<PathBuf>, dest: PathBuf, copy: bool },
+    /// A drag left the window: hand the files to the operating system.
+    DragOut(Vec<PathBuf>),
+}
+
+/// One step of the undo history.
+pub enum UndoItem {
+    /// Items that were moved or renamed: (where each is now, where it was).
+    Moved { pairs: Vec<(PathBuf, PathBuf)>, rename: bool },
+    /// Copies or newly created items; undoing sends them to the recycle bin.
+    Created { paths: Vec<PathBuf>, copy: bool },
+    /// Items sent to the recycle bin; undoing restores them.
+    Trashed(Vec<PathBuf>),
+}
+
+impl UndoItem {
+    pub fn label(&self) -> String {
+        let count = |n: usize| if n == 1 { "1 item".to_string() } else { format!("{n} items") };
+        match self {
+            UndoItem::Moved { rename: true, .. } => "rename".to_string(),
+            UndoItem::Moved { pairs, .. } => format!("move of {}", count(pairs.len())),
+            UndoItem::Created { paths, copy: true } => format!("copy of {}", count(paths.len())),
+            UndoItem::Created { .. } => "new item".to_string(),
+            UndoItem::Trashed(paths) => format!("delete of {}", count(paths.len())),
+        }
+    }
+}
+
+/// Files being dragged with the mouse inside the window.
+pub struct DragState {
+    pub paths: Vec<PathBuf>,
+    /// Folder under the pointer that would take the drop, set while drawing.
+    pub target: Option<PathBuf>,
+}
+
+impl DragState {
+    /// A folder can take the drop unless the items already live there, or it
+    /// is one of the dragged folders (or inside one).
+    pub fn accepts(&self, dest: &Path) -> bool {
+        !dest.as_os_str().is_empty() && self.paths.iter().all(|p| p.parent() != Some(dest) && !dest.starts_with(p))
+    }
 }
 
 pub struct Props {
@@ -168,10 +214,13 @@ pub enum Hook {
     /// Mouse click at a position in points, with modifiers; `count` 2 is a double click.
     Click { pos: egui::Pos2, button: PointerButton, modifiers: egui::Modifiers, count: u8 },
     Drag(egui::Pos2, egui::Pos2),
+    /// One raw pointer step: move, press or release (for pausing mid-drag).
+    Pointer { pos: egui::Pos2, pressed: Option<bool> },
     Key(egui::Modifiers, Key),
     Type(String),
     Wait(u32),
     Shot(PathBuf),
+    Resize(f32, f32),
 }
 
 /// Input events to feed into one frame.
@@ -186,6 +235,18 @@ pub struct Options {
     pub dark: Option<bool>,
     pub screenshot: Option<PathBuf>,
     pub hooks: Vec<Hook>,
+    /// Ignore saved settings and do not save any (a throwaway window).
+    pub fresh: bool,
+    /// Load and save settings even though this is a scripted run.
+    pub persist: bool,
+}
+
+impl Options {
+    /// A scripted run: isolated from the real mouse and, unless asked
+    /// otherwise, from the saved settings.
+    pub fn selftest(&self) -> bool {
+        self.screenshot.is_some() || !self.hooks.is_empty()
+    }
 }
 
 struct Shot {
@@ -223,8 +284,19 @@ pub struct App {
     pub focus_search: bool,
     /// Widths of the Date, Type and Size columns.
     pub col_w: [f32; 3],
+    pub view_mode: ViewMode,
+    pub icon_size: f32,
+    pub thumbs: Thumbs,
     pub band: Option<Band>,
+    pub drag: Option<DragState>,
+    /// What was last handed to the OS as a drag, to recognise it coming back.
+    last_drag_out: Option<(Vec<PathBuf>, Instant)>,
     pub page_rows: usize,
+    /// Tiles per row in the icon view (1 in the details view).
+    pub grid_cols: usize,
+    undo: Vec<UndoItem>,
+    pub selftest: bool,
+    persist: bool,
 
     watch_tx: Sender<Option<PathBuf>>,
     watched: Option<PathBuf>,
@@ -271,16 +343,21 @@ impl App {
         let fs_dirty = Arc::new(AtomicBool::new(false));
         let watch_tx = spawn_watcher(fs_dirty.clone(), ctx.clone());
 
+        let selftest = opts.selftest();
+        let persist = opts.persist || !(selftest || opts.fresh);
+        let saved = if persist { cc.storage.and_then(|s| s.get_string(settings::STORAGE_KEY)) } else { None };
+        let prefs = saved.map(|text| Settings::parse(&text)).unwrap_or_default();
+
         let mut cache = DirCache::default();
         let start = opts.start.unwrap_or_else(platform::home_dir);
-        let first = Tab::new(1, start, &mut cache, ctx);
+        let first = Tab::new(1, start, (prefs.sort, prefs.asc), &mut cache, ctx);
 
         App {
             tabs: vec![first],
             active: 0,
             next_tab_id: 2,
             cache,
-            show_hidden: false,
+            show_hidden: prefs.show_hidden,
             side: Sidebar::default(),
             side_tx,
             side_rx,
@@ -296,9 +373,18 @@ impl App {
             address_edit: None,
             address_focus: false,
             focus_search: false,
-            col_w: [150.0, 150.0, 90.0],
+            col_w: prefs.col_w,
+            view_mode: prefs.view,
+            icon_size: prefs.icon_size,
+            thumbs: Thumbs::new(),
             band: None,
+            drag: None,
+            last_drag_out: None,
             page_rows: 20,
+            grid_cols: 1,
+            undo: Vec::new(),
+            selftest,
+            persist,
             watch_tx,
             watched: None,
             fs_dirty,
@@ -316,6 +402,41 @@ impl App {
 
     pub fn tab(&self) -> &Tab {
         &self.tabs[self.active]
+    }
+
+    fn settings(&self) -> Settings {
+        Settings {
+            show_hidden: self.show_hidden,
+            col_w: self.col_w,
+            view: self.view_mode,
+            icon_size: self.icon_size,
+            sort: self.tab().sort,
+            asc: self.tab().asc,
+        }
+    }
+
+    /// What Ctrl+Z would undo, for the menu.
+    pub fn undo_label(&self) -> Option<String> {
+        self.undo.last().map(UndoItem::label)
+    }
+
+    fn remember(&mut self, item: UndoItem) {
+        self.undo.push(item);
+        if self.undo.len() > 50 {
+            self.undo.remove(0);
+        }
+    }
+
+    fn set_view(&mut self, mode: ViewMode) {
+        if self.view_mode != mode {
+            self.view_mode = mode;
+            self.band = None;
+            for tab in &mut self.tabs {
+                // Row heights differ between the views: keep the cursor in sight.
+                tab.set_scroll = Some(0.0);
+                tab.reveal_row = tab.focus;
+            }
+        }
     }
 
     fn tab_mut(&mut self) -> &mut Tab {
@@ -353,6 +474,7 @@ impl App {
         for tab in &mut self.tabs {
             tab.poll(hidden);
         }
+        self.thumbs.poll();
 
         // Finished file operations.
         let mut i = 0;
@@ -419,10 +541,30 @@ impl App {
 
     fn op_finished(&mut self, op: ops::Running, done: ops::Finished, ctx: &Context) {
         let n = op.progress.done_items.load(Ordering::Relaxed);
-        if !done.errors.is_empty() {
+        let clean = done.errors.is_empty();
+
+        // Record what happened so Ctrl+Z can reverse it.
+        let mut undone = None;
+        match op.note {
+            Note::Copy if !done.transfers.is_empty() => {
+                let paths = done.transfers.iter().map(|(_, now)| now.clone()).collect();
+                self.remember(UndoItem::Created { paths, copy: true });
+            }
+            Note::Move if !done.transfers.is_empty() => {
+                let pairs = done.transfers.iter().map(|(was, now)| (now.clone(), was.clone())).collect();
+                self.remember(UndoItem::Moved { pairs, rename: false });
+            }
+            Note::Trash(paths) if clean => self.remember(UndoItem::Trashed(paths)),
+            Note::Undo(label) => undone = Some(label),
+            _ => {}
+        }
+
+        if !clean {
             self.dialog = Some(Dialog::Errors { title: format!("{} finished with problems", op.title), lines: done.errors });
         } else if done.cancelled {
             self.say(format!("{} cancelled", op.title));
+        } else if let Some(label) = undone {
+            self.say(format!("Undid {label}"));
         } else if n > 0 {
             let verb = match op.title {
                 "Copying" => "Copied",
@@ -493,13 +635,21 @@ impl App {
                         continue;
                     }
                     // Shortcuts for the file list.
-                    let page = self.page_rows.max(1);
+                    // In the icon view the arrows move through a grid.
+                    let grid = self.view_mode == ViewMode::Icons;
+                    let cols = if grid { self.grid_cols.max(1) } else { 1 };
+                    let page = self.page_rows.max(1) * cols;
                     let tab = &mut self.tabs[self.active];
                     let n = tab.view.len();
                     let cur = tab.focus;
                     match key {
-                        Key::ArrowDown => tab.move_focus(cur.map_or(0, |f| f + 1), shift, ctrl),
-                        Key::ArrowUp => tab.move_focus(cur.map_or(0, |f| f.saturating_sub(1)), shift, ctrl),
+                        Key::ArrowDown => tab.move_focus(cur.map_or(0, |f| f + cols), shift, ctrl),
+                        Key::ArrowUp => tab.move_focus(cur.map_or(0, |f| if f >= cols { f - cols } else { f }), shift, ctrl),
+                        Key::ArrowRight if grid => tab.move_focus(cur.map_or(0, |f| f + 1), shift, ctrl),
+                        Key::ArrowLeft if grid => tab.move_focus(cur.map_or(0, |f| f.saturating_sub(1)), shift, ctrl),
+                        Key::Z if ctrl => actions.push(Action::Undo),
+                        Key::Num1 if ctrl => actions.push(Action::SetView(ViewMode::Details)),
+                        Key::Num2 if ctrl => actions.push(Action::SetView(ViewMode::Icons)),
                         Key::PageDown => tab.move_focus(cur.map_or(0, |f| f + page), shift, ctrl),
                         Key::PageUp => tab.move_focus(cur.map_or(0, |f| f.saturating_sub(page)), shift, ctrl),
                         Key::Home => tab.move_focus(0, shift, ctrl),
@@ -567,7 +717,36 @@ impl App {
         }
 
         // Files dragged in from another application are copied here.
-        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        // Ctrl + mouse wheel (or a pinch) resizes the icons, sliding between the two views.
+        let zoom = ctx.input(|i| i.zoom_delta());
+        if (zoom - 1.0).abs() > 0.001 && !modal {
+            match self.view_mode {
+                ViewMode::Details if zoom > 1.0 => {
+                    self.icon_size = settings::ICON_MIN;
+                    self.set_view(ViewMode::Icons);
+                }
+                ViewMode::Icons => {
+                    let size = self.icon_size * zoom;
+                    if size < settings::ICON_MIN * 0.92 {
+                        self.set_view(ViewMode::Details);
+                    } else {
+                        self.icon_size = size.clamp(settings::ICON_MIN, settings::ICON_MAX);
+                        let tab = &mut self.tabs[self.active];
+                        tab.reveal_row = tab.focus;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let mut dropped: Vec<PathBuf> =
+            ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        // Our own files dragged out and straight back in: not a copy request.
+        if let Some((ours, when)) = &self.last_drag_out {
+            if when.elapsed() < Duration::from_secs(3) && dropped.iter().all(|d| ours.contains(d)) {
+                dropped.clear();
+            }
+        }
         if !dropped.is_empty() {
             let tab = &self.tabs[self.active];
             if tab.path.as_os_str().is_empty() || tab.search.is_some() {
@@ -748,13 +927,36 @@ impl App {
                     op.progress.cancel.store(true, Ordering::Relaxed);
                 }
             }
+            Action::SetView(mode) => self.set_view(mode),
+            Action::Undo => {
+                let Some(item) = self.undo.pop() else {
+                    self.say("Nothing to undo");
+                    return;
+                };
+                let label = item.label();
+                let kind = match item {
+                    UndoItem::Moved { pairs, .. } => OpKind::MoveExact { pairs },
+                    // Undoing a copy or a new item recycles it, so even that can be taken back.
+                    UndoItem::Created { paths, .. } => OpKind::Trash { paths },
+                    UndoItem::Trashed(paths) => OpKind::Restore { paths },
+                };
+                let mut op = ops::start(kind, ctx.clone());
+                op.note = Note::Undo(label);
+                self.ops.push(op);
+            }
+            Action::DropInto { sources, dest, copy } => {
+                let kind = if copy { OpKind::Copy { sources, dest } } else { OpKind::Move { sources, dest } };
+                self.run_op(kind, ctx);
+            }
+            Action::DragOut(paths) => self.drag_out(paths, ctx),
         }
     }
 
     fn open_tab(&mut self, path: PathBuf, ctx: &Context) {
         let id = self.next_tab_id;
         self.next_tab_id += 1;
-        let tab = Tab::new(id, path, &mut self.cache, ctx);
+        let sort = (self.tab().sort, self.tab().asc);
+        let tab = Tab::new(id, path, sort, &mut self.cache, ctx);
         self.tabs.insert(self.active + 1, tab);
         self.active += 1;
         self.address_edit = None;
@@ -768,6 +970,28 @@ impl App {
         } else {
             self.launch(path);
         }
+    }
+
+    /// Continues a drag outside the window as a real OS drag-and-drop, so the
+    /// files can be dropped on the desktop, another explorer, an editor...
+    /// This blocks until the user lets go, which is how OS drags work.
+    fn drag_out(&mut self, paths: Vec<PathBuf>, ctx: &Context) {
+        if !platform::start_os_drag(&paths) {
+            return;
+        }
+        self.last_drag_out = Some((paths, Instant::now()));
+        // The OS drag loop consumed the mouse release; tell the UI the button is up.
+        let none = egui::Modifiers::NONE;
+        let up = Event::PointerButton {
+            pos: egui::pos2(-10.0, -10.0),
+            button: PointerButton::Primary,
+            pressed: false,
+            modifiers: none,
+        };
+        self.inject.push_back(Injected { events: vec![up, Event::PointerGone], modifiers: none });
+        // The target may have moved the files away.
+        self.tab_mut().refresh(ctx);
+        ctx.request_repaint();
     }
 
     /// Opens a file with its default application, off the UI thread (shell
@@ -864,6 +1088,8 @@ impl App {
             Ok(()) => {
                 let tab = self.tab_mut();
                 tab.apply_rename(&rename.original, new_name, hidden);
+                self.remember(UndoItem::Moved { pairs: vec![(new_path, old_path)], rename: true });
+                let tab = self.tab_mut();
                 if tab.search.is_none() {
                     tab.refresh(ctx);
                 }
@@ -889,6 +1115,8 @@ impl App {
                 let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let tab = self.tab_mut();
                 tab.select_when_loaded(vec![name], true);
+                self.remember(UndoItem::Created { paths: vec![target], copy: false });
+                let tab = self.tab_mut();
                 tab.refresh(ctx);
             }
             Err(e) => self.complain(format!("Could not create it: {e}")),
@@ -973,6 +1201,16 @@ impl App {
                 }
                 self.inject.push_back(frame(Vec::new(), Default::default()));
             }
+            Hook::Pointer { pos, pressed } => {
+                let none = egui::Modifiers::NONE;
+                let event = match pressed {
+                    Some(pressed) => Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: none },
+                    None => Event::PointerMoved(pos),
+                };
+                self.inject.push_back(frame(vec![Event::PointerMoved(pos)], none));
+                self.inject.push_back(frame(vec![event], none));
+                self.inject.push_back(frame(Vec::new(), none));
+            }
             Hook::Drag(from, to) => {
                 let none = egui::Modifiers::NONE;
                 let button = PointerButton::Primary;
@@ -1028,6 +1266,12 @@ impl App {
             Hook::Props => self.apply(Action::Properties, ctx),
             Hook::Rename => self.apply(Action::Rename, ctx),
             Hook::Hidden => self.apply(Action::ToggleHidden, ctx),
+            Hook::Resize(w, h) => {
+                ctx.send_viewport_cmd(ViewportCommand::InnerSize(egui::vec2(w, h)));
+                for _ in 0..10 {
+                    self.inject.push_back(frame(Vec::new(), Default::default()));
+                }
+            }
         }
     }
 
@@ -1114,9 +1358,21 @@ fn spawn_watcher(dirty: Arc<AtomicBool>, ctx: Context) -> Sender<Option<PathBuf>
 }
 
 impl eframe::App for App {
+    /// Called by the framework every 30 seconds and on exit.
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        if self.persist {
+            storage.set_string(settings::STORAGE_KEY, self.settings().to_text());
+        }
+    }
+
+    /// Panel sizes and the like are stored by the UI library itself.
+    fn persist_egui_memory(&self) -> bool {
+        self.persist
+    }
+
     fn raw_input_hook(&mut self, _ctx: &Context, raw: &mut egui::RawInput) {
         // During a scripted self-test the real mouse must not interfere.
-        if self.shot.is_some() || !self.hooks.is_empty() {
+        if self.selftest {
             raw.events.retain(|e| {
                 !matches!(
                     e,

@@ -3,10 +3,14 @@
 //! Usage: `blitz [FOLDER]`
 //!   --bench FOLDER        time the directory lister and exit
 //!   --dark | --light      force a theme (default: follow the system)
+//!   --fresh               ignore and do not save remembered settings
+//!   --at X,Y  --size W,H  window position and size, in points
 //!   --screenshot FILE     self-test: run the scripted steps, save a PNG, exit
 //!     steps: --click X,Y  --dclick X,Y  --rclick X,Y  --ctrlclick X,Y  --shiftclick X,Y
-//!            --drag X,Y X,Y  --key ctrl+shift+n  --type TEXT  --wait FRAMES  --shot FILE
-//!            --select N  --filter TEXT  --deep  --props  --rename  --hidden
+//!            --drag X,Y X,Y  --press X,Y  --move X,Y  --release X,Y
+//!            --key ctrl+shift+n  --type TEXT  --wait FRAMES  --shot FILE
+//!            --select N  --filter TEXT  --deep  --props  --rename  --hidden  --resize W,H
+//!     (--persist makes a scripted run load and save its own settings file)
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -17,7 +21,9 @@ mod icons;
 mod loader;
 mod ops;
 mod platform;
+mod settings;
 mod tab;
+mod thumbs;
 mod view;
 
 use std::path::PathBuf;
@@ -31,6 +37,7 @@ use app::{Hook, Options};
 fn main() -> eframe::Result {
     let mut opts = Options::default();
     let mut bench: Option<PathBuf> = None;
+    let (mut place, mut size) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -44,6 +51,15 @@ fn main() -> eframe::Result {
             "--props" => opts.hooks.push(Hook::Props),
             "--rename" => opts.hooks.push(Hook::Rename),
             "--hidden" => opts.hooks.push(Hook::Hidden),
+            "--persist" => opts.persist = true,
+            "--fresh" => opts.fresh = true,
+            "--at" => place = args.next().and_then(|s| parse_pos(&s)),
+            "--size" => size = args.next().and_then(|s| parse_pos(&s)),
+            "--resize" => {
+                if let Some(size) = args.next().and_then(|s| parse_pos(&s)) {
+                    opts.hooks.push(Hook::Resize(size.x, size.y));
+                }
+            }
             "--click" | "--dclick" | "--rclick" | "--ctrlclick" | "--shiftclick" => {
                 let Some(pos) = args.next().and_then(|s| parse_pos(&s)) else { continue };
                 let (button, count) = match arg.as_str() {
@@ -57,6 +73,15 @@ fn main() -> eframe::Result {
                     _ => egui::Modifiers::NONE,
                 };
                 opts.hooks.push(Hook::Click { pos, button, modifiers, count });
+            }
+            "--press" | "--move" | "--release" => {
+                let Some(pos) = args.next().and_then(|s| parse_pos(&s)) else { continue };
+                let pressed = match arg.as_str() {
+                    "--press" => Some(true),
+                    "--release" => Some(false),
+                    _ => None,
+                };
+                opts.hooks.push(Hook::Pointer { pos, pressed });
             }
             "--drag" => {
                 let (from, to) = (args.next().and_then(|s| parse_pos(&s)), args.next().and_then(|s| parse_pos(&s)));
@@ -85,15 +110,30 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
-    let viewport = egui::ViewportBuilder::default()
+    // Window size and position, panel widths and our own settings are kept
+    // in one file under the user's data folder. Scripted runs use a separate
+    // file (and only touch it with --persist) so they never disturb real use.
+    let selftest = opts.selftest();
+    let remember = opts.persist || !(selftest || opts.fresh);
+    let app_id = match (selftest || opts.fresh, opts.persist) {
+        (false, _) => "blitz",
+        (true, true) => "blitz-selftest",
+        // Never written, so nothing is ever read back either.
+        (true, false) => "blitz-scratch",
+    };
+    let size = size.unwrap_or(egui::pos2(1120.0, 720.0));
+    let mut viewport = egui::ViewportBuilder::default()
         .with_title("Blitz")
-        .with_app_id("blitz")
-        .with_inner_size([1120.0, 720.0])
+        .with_app_id(app_id)
+        .with_inner_size([size.x, size.y])
         .with_min_inner_size([560.0, 340.0])
         .with_icon(app_icon())
         .with_drag_and_drop(true);
-    let native = eframe::NativeOptions { viewport, vsync: true, ..Default::default() };
-    eframe::run_native("Blitz", native, Box::new(move |cc| Ok(Box::new(app::App::new(cc, opts)))))
+    if let Some(place) = place {
+        viewport = viewport.with_position(place);
+    }
+    let native = eframe::NativeOptions { viewport, vsync: true, persist_window: remember, ..Default::default() };
+    eframe::run_native(app_id, native, Box::new(move |cc| Ok(Box::new(app::App::new(cc, opts)))))
 }
 
 /// "X,Y" in points.

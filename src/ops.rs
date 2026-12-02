@@ -18,17 +18,35 @@ pub enum OpKind {
     Trash { paths: Vec<PathBuf> },
     /// Delete permanently.
     Delete { paths: Vec<PathBuf> },
+    /// Move each item to an exact path (how undo puts things back).
+    MoveExact { pairs: Vec<(PathBuf, PathBuf)> },
+    /// Bring items back out of the recycle bin to where they were.
+    Restore { paths: Vec<PathBuf> },
 }
 
 impl OpKind {
     pub fn title(&self) -> &'static str {
         match self {
             OpKind::Copy { .. } => "Copying",
-            OpKind::Move { .. } => "Moving",
+            OpKind::Move { .. } | OpKind::MoveExact { .. } => "Moving",
             OpKind::Trash { .. } => "Recycling",
             OpKind::Delete { .. } => "Deleting",
+            OpKind::Restore { .. } => "Restoring",
         }
     }
+}
+
+/// What a finished operation means for the undo history.
+#[derive(Default)]
+pub enum Note {
+    /// Not undoable (permanent delete), or nothing to record.
+    #[default]
+    Plain,
+    Copy,
+    Move,
+    Trash(Vec<PathBuf>),
+    /// This operation *is* an undo; the text says of what.
+    Undo(String),
 }
 
 #[derive(Default)]
@@ -43,6 +61,8 @@ pub struct Finished {
     pub errors: Vec<String>,
     /// Names created in the destination folder, so the UI can select them.
     pub created: Vec<String>,
+    /// Every item that was copied or moved: where it came from, where it is now.
+    pub transfers: Vec<(PathBuf, PathBuf)>,
     pub cancelled: bool,
 }
 
@@ -52,6 +72,7 @@ pub struct Running {
     pub rx: Receiver<Finished>,
     /// Folder whose listing the operation changes.
     pub affects: Option<PathBuf>,
+    pub note: Note,
 }
 
 pub fn start(kind: OpKind, ctx: Context) -> Running {
@@ -60,22 +81,36 @@ pub fn start(kind: OpKind, ctx: Context) -> Running {
     let title = kind.title();
     let affects = match &kind {
         OpKind::Copy { dest, .. } | OpKind::Move { dest, .. } => Some(dest.clone()),
-        OpKind::Trash { paths } | OpKind::Delete { paths } => {
+        OpKind::Trash { paths } | OpKind::Delete { paths } | OpKind::Restore { paths } => {
             paths.first().and_then(|p| p.parent()).map(Path::to_path_buf)
         }
+        OpKind::MoveExact { pairs } => pairs.first().and_then(|(_, to)| to.parent()).map(Path::to_path_buf),
+    };
+    let note = match &kind {
+        OpKind::Copy { .. } => Note::Copy,
+        OpKind::Move { .. } => Note::Move,
+        OpKind::Trash { paths } => Note::Trash(paths.clone()),
+        _ => Note::Plain,
     };
     let p = progress.clone();
     std::thread::Builder::new()
         .name("fileop".into())
         .spawn(move || {
-            let mut w = Worker { p, ctx: ctx.clone(), errors: Vec::new(), created: Vec::new(), buf: Vec::new() };
+            let mut w = Worker {
+                p,
+                ctx: ctx.clone(),
+                errors: Vec::new(),
+                created: Vec::new(),
+                transfers: Vec::new(),
+                buf: Vec::new(),
+            };
             w.run(kind);
             let cancelled = w.cancelled();
-            let _ = tx.send(Finished { errors: w.errors, created: w.created, cancelled });
+            let _ = tx.send(Finished { errors: w.errors, created: w.created, transfers: w.transfers, cancelled });
             ctx.request_repaint();
         })
         .expect("spawn file operation thread");
-    Running { title, progress, rx, affects }
+    Running { title, progress, rx, affects, note }
 }
 
 struct Worker {
@@ -83,6 +118,7 @@ struct Worker {
     ctx: Context,
     errors: Vec<String>,
     created: Vec<String>,
+    transfers: Vec<(PathBuf, PathBuf)>,
     buf: Vec<u8>,
 }
 
@@ -138,7 +174,49 @@ impl Worker {
                     self.ctx.request_repaint();
                 }
             }
+            OpKind::MoveExact { pairs } => {
+                for (from, to) in pairs {
+                    if self.cancelled() {
+                        break;
+                    }
+                    if exists(&to) {
+                        self.fail(&to, "something with this name is already there");
+                        continue;
+                    }
+                    match self.move_path(&from, &to) {
+                        Ok(()) => {
+                            if let Some(n) = to.file_name() {
+                                self.created.push(n.to_string_lossy().into_owned());
+                            }
+                        }
+                        Err(e) => self.fail(&from, e),
+                    }
+                    self.p.done_items.fetch_add(1, Ordering::Relaxed);
+                    self.ctx.request_repaint();
+                }
+            }
+            OpKind::Restore { paths } => match restore_from_trash(&paths) {
+                Ok(restored) => {
+                    self.p.done_items.store(restored.len() as u64, Ordering::Relaxed);
+                    self.created.extend(restored);
+                }
+                Err(e) => self.errors.push(e),
+            },
         }
+    }
+
+    /// Moves `src` to exactly `target`: an instant rename when both are on
+    /// one volume, otherwise copy and then remove the original.
+    fn move_path(&mut self, src: &Path, target: &Path) -> io::Result<()> {
+        if fs::rename(src, target).is_ok() {
+            return Ok(());
+        }
+        self.p.total_bytes.fetch_add(total_size(&[src.to_path_buf()], &self.p.cancel), Ordering::Relaxed);
+        self.copy_tree(src, target)?;
+        if self.cancelled() {
+            return Ok(());
+        }
+        if fs::symlink_metadata(src)?.is_dir() { fs::remove_dir_all(src) } else { fs::remove_file(src) }
     }
 
     /// Copies or moves one top-level item into `dest_dir`.
@@ -153,25 +231,13 @@ impl Worker {
             return; // moving something onto itself is a no-op
         }
         let target = unique_name(dest_dir, &name.to_string_lossy(), same_dir);
-        let result = if is_move {
-            // A rename is instant when source and destination share a volume.
-            fs::rename(src, &target).or_else(|_| {
-                self.p.total_bytes.fetch_add(total_size(&[src.to_path_buf()], &self.p.cancel), Ordering::Relaxed);
-                self.copy_tree(src, &target).and_then(|()| {
-                    if self.cancelled() {
-                        return Ok(());
-                    }
-                    if fs::symlink_metadata(src)?.is_dir() { fs::remove_dir_all(src) } else { fs::remove_file(src) }
-                })
-            })
-        } else {
-            self.copy_tree(src, &target)
-        };
+        let result = if is_move { self.move_path(src, &target) } else { self.copy_tree(src, &target) };
         match result {
             Ok(()) => {
                 if let Some(n) = target.file_name() {
                     self.created.push(n.to_string_lossy().into_owned());
                 }
+                self.transfers.push((src.to_path_buf(), target));
             }
             Err(e) => self.fail(src, e),
         }
@@ -251,6 +317,32 @@ fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
     use std::os::windows::fs::{symlink_dir, symlink_file};
     let target = fs::read_link(src)?;
     if fs::metadata(src).map(|m| m.is_dir()).unwrap_or(false) { symlink_dir(target, dst) } else { symlink_file(target, dst) }
+}
+
+/// Restores the most recently recycled item for each of `paths`. Returns the
+/// names that came back.
+fn restore_from_trash(paths: &[PathBuf]) -> Result<Vec<String>, String> {
+    let same = |a: &Path, b: &Path| {
+        if cfg!(windows) { a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy()) } else { a == b }
+    };
+    let bin = trash::os_limited::list().map_err(|e| format!("Could not read the recycle bin: {e}"))?;
+    let mut chosen = Vec::new();
+    let mut names = Vec::new();
+    for path in paths {
+        let newest = bin.iter().filter(|item| same(&item.original_path(), path)).max_by_key(|item| item.time_deleted);
+        if let Some(item) = newest {
+            chosen.push(item.clone());
+            names.push(item.name.to_string_lossy().into_owned());
+        }
+    }
+    let missing = paths.len() - chosen.len();
+    if !chosen.is_empty() {
+        trash::os_limited::restore_all(chosen).map_err(|e| format!("Could not restore from the recycle bin: {e}"))?;
+    }
+    if missing > 0 {
+        return Err(format!("{missing} item(s) are no longer in the recycle bin."));
+    }
+    Ok(names)
 }
 
 fn total_size(paths: &[PathBuf], cancel: &AtomicBool) -> u64 {
@@ -367,11 +459,47 @@ mod tests {
         let r = run(OpKind::Copy { sources: vec![src.clone()], dest: src.join("tree") });
         assert_eq!(r.errors.len(), 1);
 
+        // Moving back to an exact path (undo), which refuses to overwrite.
+        let r = run(OpKind::MoveExact { pairs: vec![(dst.join("one - Copy.txt"), src.join("back.txt"))] });
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert!(src.join("back.txt").exists() && !dst.join("one - Copy.txt").exists());
+        let r = run(OpKind::MoveExact { pairs: vec![(src.join("back.txt"), src.join("one.txt"))] });
+        assert_eq!(r.errors.len(), 1);
+        assert!(src.join("back.txt").exists());
+
         // Permanent delete.
         let r = run(OpKind::Delete { paths: vec![dst.join("tree"), dst.join("one.txt")] });
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert!(!dst.join("tree").exists() && !dst.join("one.txt").exists());
 
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn transfers_are_reported() {
+        let d = scratch("report");
+        fs::create_dir_all(d.join("to")).unwrap();
+        fs::write(d.join("a.txt"), b"a").unwrap();
+        let r = run(OpKind::Move { sources: vec![d.join("a.txt")], dest: d.join("to") });
+        assert_eq!(r.transfers, [(d.join("a.txt"), d.join("to").join("a.txt"))]);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn recycle_and_restore() {
+        let d = scratch("bin");
+        let file = d.join("recycle-me.txt");
+        fs::write(&file, b"precious").unwrap();
+        let r = run(OpKind::Trash { paths: vec![file.clone()] });
+        if !r.errors.is_empty() {
+            // No usable trash on this system (e.g. some containers): nothing to check.
+            let _ = fs::remove_dir_all(&d);
+            return;
+        }
+        assert!(!file.exists());
+        let r = run(OpKind::Restore { paths: vec![file.clone()] });
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(fs::read(&file).unwrap(), b"precious");
         fs::remove_dir_all(&d).unwrap();
     }
 }

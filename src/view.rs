@@ -14,11 +14,13 @@ use eframe::egui::{
     TextEdit, TextStyle, Theme, TopBottomPanel, Ui, Vec2, pos2, vec2,
 };
 
-use crate::app::{Action, App, Band, Dialog, Pal, address_id, rename_id, search_id, text_focused};
+use crate::app::{Action, App, Band, Dialog, DragState, Pal, address_id, rename_id, search_id, text_focused};
 use crate::fsx::{self, SortKey};
 use crate::icons::{self, Glyph};
 use crate::platform::{self, Place};
-use crate::tab::Tab;
+use crate::settings::ViewMode;
+use crate::tab::{Rename, Tab};
+use crate::thumbs;
 
 pub const ROW_H: f32 = 26.0;
 const HEADER_H: f32 = 28.0;
@@ -114,6 +116,10 @@ fn icon_button(ui: &mut Ui, pal: &Pal, glyph: Glyph, enabled: bool, tip: &str) -
 
 pub fn draw(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
     let plain = |fill: Color32| Frame::new().fill(fill);
+    // Drop targets announce themselves while the panels are drawn.
+    if let Some(drag) = &mut app.drag {
+        drag.target = None;
+    }
 
     TopBottomPanel::top("tabs")
         .exact_height(36.0)
@@ -155,6 +161,7 @@ pub fn draw(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) 
 
     CentralPanel::default().frame(plain(pal.bg)).show(ctx, |ui| file_list(app, ui, pal, actions));
 
+    drag_feedback(app, ctx, pal, actions);
     dialogs(app, ctx, pal, actions);
 }
 
@@ -178,8 +185,13 @@ fn tab_bar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
         let close = ui.interact(close_r, id.with("close"), Sense::click());
         let active = i == app.active;
         let hot = resp.hovered() || close.hovered();
+        // Files can be dropped on another tab to move them into its folder.
+        let receiving = !active && tab.search.is_none() && drop_zone(&mut app.drag, ui, r, &tab.path);
 
-        if active {
+        if receiving {
+            p.rect_filled(r.shrink2(vec2(0.0, 2.0)), 6.0, pal.sel);
+            p.rect_stroke(r.shrink2(vec2(0.0, 2.0)), 6.0, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+        } else if active {
             p.rect_filled(r, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, pal.panel);
         } else if hot {
             p.rect_filled(r.shrink2(vec2(0.0, 2.0)), 6.0, pal.hover);
@@ -246,13 +258,27 @@ fn toolbar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
         }
         ui.add_space(6.0);
 
-        let hidden_w = 34.0;
+        let toggles_w = 66.0;
         let search_w = (ui.available_width() * 0.28).clamp(150.0, 280.0);
-        let addr_w = (ui.available_width() - search_w - hidden_w - 22.0).max(80.0);
+        let addr_w = (ui.available_width() - search_w - toggles_w - 22.0).max(80.0);
         address_bar(app, ui, pal, addr_w, actions);
         ui.add_space(8.0);
         search_box(app, ui, pal, search_w, actions);
         ui.add_space(4.0);
+
+        // Details / icons switch.
+        let icons_on = app.view_mode == ViewMode::Icons;
+        let (r, resp) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::click());
+        if icons_on {
+            ui.painter().rect_filled(r, 6.0, pal.sel);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r, 6.0, pal.hover);
+        }
+        icons::glyph(ui.painter(), Glyph::Grid, icons::centered(r, 16.0), if icons_on { pal.accent } else { pal.dim });
+        let tip = if icons_on { "Switch to details (Ctrl+1)" } else { "Switch to icons with thumbnails (Ctrl+2)" };
+        if resp.on_hover_text(tip).clicked() {
+            actions.push(Action::SetView(if icons_on { ViewMode::Details } else { ViewMode::Icons }));
+        }
 
         // Hidden-files toggle.
         let (r, resp) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::click());
@@ -342,7 +368,10 @@ fn address_bar(app: &mut App, ui: &mut Ui, pal: &Pal, width: f32, actions: &mut 
         let w = widths[i].min(rect.right() - 8.0 - x).max(0.0);
         let r = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(w, rect.height() - 6.0));
         let resp = ui.interact(r, ui.id().with(("crumb", i)), Sense::click());
-        if resp.hovered() {
+        if drop_zone(&mut app.drag, ui, r, &trail[i].1) {
+            p.rect_filled(r, 5.0, pal.sel);
+            p.rect_stroke(r, 5.0, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+        } else if resp.hovered() {
             p.rect_filled(r, 5.0, pal.hover);
         }
         let color = if i == last { pal.text } else { pal.dim };
@@ -420,6 +449,7 @@ fn search_box(app: &mut App, ui: &mut Ui, pal: &Pal, width: f32, actions: &mut V
 fn sidebar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
     let current = app.tab().path.clone();
     let in_search = app.tab().search.is_some();
+    let drag = &mut app.drag;
     ScrollArea::vertical().id_salt("sidebar-scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.add_space(8.0);
@@ -442,8 +472,12 @@ fn sidebar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
                 let r = Rect::from_min_max(pos2(r.left() + 6.0, r.top()), pos2(r.right() - 7.0, r.bottom()));
                 let here = !in_search && place.path == current;
+                let receiving = drop_zone(drag, ui, r, &place.path);
                 let p = ui.painter();
-                if here {
+                if receiving {
+                    p.rect_filled(r, 6.0, pal.sel);
+                    p.rect_stroke(r, 6.0, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+                } else if here {
                     p.rect_filled(r, 6.0, pal.sel);
                 } else if resp.hovered() {
                     p.rect_filled(r, 6.0, pal.hover);
@@ -627,22 +661,151 @@ fn header(ui: &mut Ui, pal: &Pal, rect: Rect, cols: &Cols, tab: &Tab, col_w: &mu
     }
 }
 
+/// Where each item sits in the scrolling area, for both views: a single
+/// column of rows in the details view, a grid of tiles in the icon view.
+struct Geom {
+    n: usize,
+    cols: usize,
+    cell: Vec2,
+    left: f32,
+}
+
+impl Geom {
+    fn rows(&self) -> usize {
+        self.n.div_ceil(self.cols)
+    }
+
+    fn height(&self) -> f32 {
+        self.rows() as f32 * self.cell.y
+    }
+
+    /// Item under a point given in content coordinates.
+    fn index_at(&self, p: Vec2) -> Option<usize> {
+        if p.y < 0.0 || p.x < self.left {
+            return None;
+        }
+        let col = ((p.x - self.left) / self.cell.x) as usize;
+        if col >= self.cols {
+            return None;
+        }
+        let i = (p.y / self.cell.y) as usize * self.cols + col;
+        (i < self.n).then_some(i)
+    }
+
+    /// Cell of item `i`, in content coordinates.
+    fn cell_rect(&self, i: usize) -> Rect {
+        let (row, col) = (i / self.cols, i % self.cols);
+        Rect::from_min_size(pos2(self.left + col as f32 * self.cell.x, row as f32 * self.cell.y), self.cell)
+    }
+
+    /// Rows and columns touched by the box between two content points:
+    /// `(first_row, last_row, first_col, last_col)`.
+    fn span(&self, a: Vec2, b: Vec2) -> Option<(usize, usize, usize, usize)> {
+        let (x0, x1) = (a.x.min(b.x), a.x.max(b.x));
+        let (y0, y1) = (a.y.min(b.y), a.y.max(b.y));
+        if self.n == 0 || y1 < 0.0 || x1 < self.left {
+            return None;
+        }
+        let r0 = (y0.max(0.0) / self.cell.y) as usize;
+        let r1 = ((y1 / self.cell.y) as usize).min(self.rows() - 1);
+        let c0 = ((x0 - self.left).max(0.0) / self.cell.x) as usize;
+        let c1 = (((x1 - self.left) / self.cell.x) as usize).min(self.cols - 1);
+        (r0 <= r1 && c0 <= c1).then_some((r0, r1, c0, c1))
+    }
+}
+
+/// While files are being dragged, offers `rect` as a place to drop them into
+/// `dest`. Returns true when the pointer is on it (the caller highlights it).
+fn drop_zone(drag: &mut Option<DragState>, ui: &Ui, rect: Rect, dest: &Path) -> bool {
+    let Some(drag) = drag else { return false };
+    if !drag.accepts(dest) {
+        return false;
+    }
+    let over = ui.ctx().pointer_latest_pos().is_some_and(|p| rect.contains(p));
+    if over {
+        drag.target = Some(dest.to_path_buf());
+    }
+    over
+}
+
+/// Up to two centred lines of text for a tile label.
+fn tile_label(p: &Painter, text: &str, font: FontId, color: Color32, width: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::simple(text.to_owned(), font, color, width.max(8.0));
+    job.wrap.max_rows = 2;
+    job.wrap.break_anywhere = false;
+    job.halign = Align::Center;
+    p.layout_job(job)
+}
+
+/// The in-place rename text field.
+fn rename_field(ui: &mut Ui, pal: &Pal, field: Rect, rn: &mut Rename, is_dir: bool, centered: bool, actions: &mut Vec<Action>) {
+    let p = ui.painter().clone();
+    p.rect_filled(field, 4.0, pal.field);
+    p.rect_stroke(field, 4.0, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
+    let inner = field.shrink2(vec2(5.0, 0.0));
+    let edit = TextEdit::singleline(&mut rn.text)
+        .id(rename_id())
+        .frame(false)
+        .font(FontId::proportional(13.5))
+        .horizontal_align(if centered { Align::Center } else { Align::LEFT })
+        .vertical_align(Align::Center)
+        .desired_width(inner.width());
+    let r = put_edit(ui, inner, edit);
+    if rn.just_started {
+        rn.just_started = false;
+        r.request_focus();
+        // Preselect the name without its extension.
+        let stem = match rn.text.rfind('.') {
+            Some(i) if i > 0 && !is_dir => rn.text[..i].chars().count(),
+            _ => rn.text.chars().count(),
+        };
+        let mut state = TextEdit::load_state(ui.ctx(), rename_id()).unwrap_or_default();
+        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(stem))));
+        TextEdit::store_state(ui.ctx(), rename_id(), state);
+    } else if r.lost_focus() {
+        if ui.input(|i| i.key_pressed(Key::Escape)) {
+            actions.push(Action::CancelRename);
+        } else {
+            actions.push(Action::CommitRename(rn.text.clone()));
+        }
+    }
+}
+
 fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
     let ctx = ui.ctx().clone();
     ui.spacing_mut().item_spacing = Vec2::ZERO;
     let typing = text_focused(&ctx);
-    let can_paste = app.can_paste();
-    let show_hidden = app.show_hidden;
+    let menu = MenuInfo {
+        can_paste: app.can_paste(),
+        show_hidden: app.show_hidden,
+        undo: app.undo_label(),
+        icons: app.view_mode == ViewMode::Icons,
+    };
+    let icons_mode = menu.icons;
+    let icon = app.icon_size;
 
     let (header_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
     let cols = Cols::new(header_rect, &app.col_w);
     header(ui, pal, header_rect, &cols, &app.tabs[app.active], &mut app.col_w, actions);
 
     let body = ui.available_rect_before_wrap();
-    app.page_rows = ((body.height() / ROW_H) as usize).max(1);
+    let n = app.tabs[app.active].view.len();
+    let geom = if icons_mode {
+        let usable = body.width() - SCROLL_W - 8.0;
+        let count = (usable / (icon + 30.0)).floor().max(1.0) as usize;
+        Geom { n, cols: count, cell: vec2(usable / count as f32, icon + 50.0), left: 4.0 }
+    } else {
+        Geom { n, cols: 1, cell: vec2(body.width(), ROW_H), left: 0.0 }
+    };
+    app.grid_cols = geom.cols;
+    app.page_rows = ((body.height() / geom.cell.y) as usize).max(1);
+
     let tab = &mut app.tabs[app.active];
     let band = &mut app.band;
+    let drag = &mut app.drag;
+    let thumbs = &mut app.thumbs;
     let cut = &app.cut;
+    let draggable = !tab.path.as_os_str().is_empty();
 
     // Thin activity line while a load takes long enough to notice.
     if tab.loading && tab.load_started.elapsed().as_millis() > 120 {
@@ -654,8 +817,7 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
         ctx.request_repaint();
     }
 
-    let n = tab.view.len();
-    let content_h = n as f32 * ROW_H;
+    let content_h = geom.height();
     let viewport_h = body.height();
 
     // One-shot scroll requests (restoring a position, keeping the cursor visible).
@@ -666,9 +828,10 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
             tab.set_scroll = None;
         }
     }
-    if let Some(row) = tab.reveal_row.take() {
+    if let Some(item) = tab.reveal_row.take() {
         let cur = want.unwrap_or(tab.scroll_offset);
-        let (top, bottom) = (row as f32 * ROW_H, (row + 1) as f32 * ROW_H);
+        let row = (item / geom.cols) as f32;
+        let (top, bottom) = (row * geom.cell.y, (row + 1.0) * geom.cell.y);
         if top < cur {
             want = Some(top);
         } else if bottom > cur + viewport_h {
@@ -692,68 +855,86 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
         let p = ui.painter().clone();
         let clip = ui.clip_rect();
         let mods = ui.input(|i| i.modifiers);
-        let row_at = |pos: Pos2| -> Option<usize> {
-            let y = pos.y - origin.y;
-            if y < 0.0 {
-                return None;
-            }
-            let r = (y / ROW_H) as usize;
-            (r < n).then_some(r)
-        };
+        let font = FontId::proportional(13.5);
+        let small = FontId::proportional(12.5);
+        let name_l = cols.left + 38.0;
+        let item_at = |pos: Pos2| geom.index_at(pos - origin);
+        let on_screen = |i: usize| geom.cell_rect(i).translate(origin.to_vec2());
 
         // ---- mouse ----
         if resp.clicked() {
-            match resp.interact_pointer_pos().and_then(row_at) {
-                Some(r) if mods.shift => tab.select_range_to(r, mods.command),
-                Some(r) if mods.command => tab.toggle(r),
-                Some(r) => tab.select_only(r),
+            match resp.interact_pointer_pos().and_then(item_at) {
+                Some(i) if mods.shift => tab.select_range_to(i, mods.command),
+                Some(i) if mods.command => tab.toggle(i),
+                Some(i) => tab.select_only(i),
                 None => tab.clear_selection(),
             }
         }
         if resp.double_clicked() {
-            if let Some(r) = resp.interact_pointer_pos().and_then(row_at) {
-                actions.push(Action::OpenRow(r));
+            if let Some(i) = resp.interact_pointer_pos().and_then(item_at) {
+                actions.push(Action::OpenRow(i));
             }
         }
         if resp.middle_clicked() {
-            if let Some(r) = resp.interact_pointer_pos().and_then(row_at) {
-                if tab.entry(r).is_dir() {
-                    actions.push(Action::NewTabAt(tab.entry_path(r)));
+            if let Some(i) = resp.interact_pointer_pos().and_then(item_at) {
+                if tab.entry(i).is_dir() {
+                    actions.push(Action::NewTabAt(tab.entry_path(i)));
                 }
             }
         }
         if resp.secondary_clicked() {
-            match resp.interact_pointer_pos().and_then(row_at) {
-                Some(r) => {
-                    if !tab.entry(r).selected {
-                        tab.select_only(r);
+            match resp.interact_pointer_pos().and_then(item_at) {
+                Some(i) => {
+                    if !tab.entry(i).selected {
+                        tab.select_only(i);
                     }
                 }
                 None => tab.clear_selection(),
             }
         }
 
-        // Rubber-band selection.
+        // A drag that starts on an item's icon or name picks the item up;
+        // one that starts on empty space draws a selection box.
         if resp.drag_started_by(PointerButton::Primary) {
             if let Some(start) = ui.input(|i| i.pointer.press_origin()) {
-                *band = Some(Band { start: start - origin, additive: mods.command });
+                let grabbed = item_at(start).filter(|&i| {
+                    if !draggable {
+                        false
+                    } else if icons_mode {
+                        on_screen(i).shrink(6.0).contains(start)
+                    } else {
+                        let text_w = elided(&p, tab.entry(i).fname(), font.clone(), pal.text, cols.name_r - 10.0 - name_l).size().x;
+                        start.x >= cols.left + 6.0 && start.x <= name_l + text_w + 8.0
+                    }
+                });
+                match grabbed {
+                    Some(i) => {
+                        if !tab.entry(i).selected {
+                            tab.select_only(i);
+                        }
+                        *drag = Some(DragState { paths: tab.selected_paths(), target: None });
+                    }
+                    None => *band = Some(Band { start: start - origin, additive: mods.command }),
+                }
             }
         }
+
         let mut band_rect = None;
         if let Some(b) = band.as_ref() {
             match ui.input(|i| i.pointer.latest_pos()) {
                 Some(cur) if resp.dragged_by(PointerButton::Primary) => {
                     let end = cur - origin;
-                    let (y0, y1) = (b.start.y.min(end.y), b.start.y.max(end.y));
-                    let lo = (y0.max(0.0) / ROW_H) as usize;
-                    if y1 >= 0.0 && lo < n {
-                        let hi = ((y1 / ROW_H) as usize).min(n - 1);
-                        tab.select_span(lo, hi, b.additive);
-                        let at = ((end.y.max(0.0) / ROW_H) as usize).min(n - 1);
+                    match geom.span(b.start, end) {
+                        Some((r0, r1, _, _)) if geom.cols == 1 => tab.select_span(r0, r1, b.additive),
+                        Some((r0, r1, c0, c1)) => {
+                            let cells = (r0..=r1).flat_map(|r| (c0..=c1).map(move |c| r * geom.cols + c));
+                            tab.select_indices(cells, b.additive);
+                        }
+                        None if !b.additive => tab.clear_selection(),
+                        None => {}
+                    }
+                    if let Some(at) = geom.index_at(end) {
                         tab.focus = Some(at);
-                        tab.anchor = Some(((b.start.y.max(0.0) / ROW_H) as usize).min(n - 1));
-                    } else if !b.additive {
-                        tab.clear_selection();
                     }
                     band_rect = Some(Rect::from_two_pos(origin + b.start, cur));
                     if cur.y < clip.top() + 18.0 {
@@ -768,86 +949,112 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
             }
         }
 
-        resp.context_menu(|ui| context_menu(ui, tab, can_paste, show_hidden, actions));
+        // While dragging files, a folder under the pointer can take them.
+        let mut drop_item = None;
+        if drag.is_some() {
+            if let Some(pos) = ctx.pointer_latest_pos().filter(|p| clip.contains(*p)) {
+                if let Some(i) = item_at(pos) {
+                    let e = tab.entry(i);
+                    if e.is_dir() && !e.selected && drop_zone(drag, ui, on_screen(i), &tab.entry_path(i)) {
+                        drop_item = Some(i);
+                    }
+                }
+                // Keep scrolling reachable during a drag.
+                if pos.y < clip.top() + 18.0 {
+                    ui.scroll_with_delta(vec2(0.0, 14.0));
+                    ctx.request_repaint();
+                } else if pos.y > clip.bottom() - 18.0 {
+                    ui.scroll_with_delta(vec2(0.0, -14.0));
+                    ctx.request_repaint();
+                }
+            }
+        }
 
-        // ---- rows ----
-        let first = (viewport.min.y / ROW_H).floor().max(0.0) as usize;
-        let last = ((viewport.max.y / ROW_H).ceil().max(0.0) as usize).min(n);
-        let hover_row = if band.is_none() { resp.hover_pos().and_then(row_at) } else { None };
+        resp.context_menu(|ui| context_menu(ui, tab, &menu, actions));
+
+        // ---- visible items ----
+        let first = (viewport.min.y / geom.cell.y).floor().max(0.0) as usize * geom.cols;
+        let last = ((viewport.max.y / geom.cell.y).ceil().max(0.0) as usize * geom.cols).min(n);
+        let hover = if band.is_none() && drag.is_none() { resp.hover_pos().and_then(item_at) } else { None };
         let rename_row = tab.rename_row();
-        let font = FontId::proportional(13.5);
-        let small = FontId::proportional(12.5);
+        let dim = pal.faint.lerp_to_gamma(pal.dim, 0.5);
 
         for vi in first..last {
             let e = &tab.entries[tab.view[vi] as usize];
-            let y = origin.y + vi as f32 * ROW_H;
-            let row = Rect::from_min_max(pos2(origin.x + 5.0, y + 0.5), pos2(origin.x + width - 3.0, y + ROW_H - 0.5));
-            if e.selected {
-                p.rect_filled(row, 5.0, pal.sel);
-            } else if hover_row == Some(vi) {
-                p.rect_filled(row, 5.0, pal.hover);
+            let cell = on_screen(vi);
+            let tile = if icons_mode {
+                cell.shrink2(vec2(3.0, 2.0))
+            } else {
+                Rect::from_min_max(pos2(origin.x + 5.0, cell.top() + 0.5), pos2(origin.x + width - 3.0, cell.bottom() - 0.5))
+            };
+            if e.selected || drop_item == Some(vi) {
+                p.rect_filled(tile, 5.0, pal.sel);
+            } else if hover == Some(vi) {
+                p.rect_filled(tile, 5.0, pal.hover);
             }
-            if tab.focus == Some(vi) && !typing && tab.sel_count != 1 {
-                p.rect_stroke(row, 5.0, Stroke::new(1.0, pal.accent.gamma_multiply(0.8)), StrokeKind::Inside);
+            if drop_item == Some(vi) {
+                p.rect_stroke(tile, 5.0, Stroke::new(1.5, pal.accent), StrokeKind::Inside);
+            } else if tab.focus == Some(vi) && !typing && tab.sel_count != 1 {
+                p.rect_stroke(tile, 5.0, Stroke::new(1.0, pal.accent.gamma_multiply(0.8)), StrokeKind::Inside);
             }
 
             let faded = e.is_hidden() || (!cut.is_empty() && cut.contains(&fsx::entry_path(&tab.path, e)));
-            let icon_r = Rect::from_min_size(pos2(cols.left + 12.0, y), vec2(18.0, ROW_H));
-            icons::file(&p, fsx::kind_of(e), icons::centered(icon_r, 16.0), pal.dark, faded);
-
-            let name_l = cols.left + 38.0;
             let name_color = if faded { pal.dim } else { pal.text };
-            let line = |l: f32, r: f32| Rect::from_min_max(pos2(l, y), pos2(r, y + ROW_H));
+            let kind = fsx::kind_of(e);
 
-            if rename_row == Some(vi) {
-                if let Some(rn) = tab.rename.as_mut() {
-                    let field = Rect::from_min_max(pos2(name_l - 5.0, y + 2.0), pos2(cols.name_r - 8.0, y + ROW_H - 2.0));
-                    p.rect_filled(field, 4.0, pal.field);
-                    p.rect_stroke(field, 4.0, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
-                    let inner = field.shrink2(vec2(5.0, 0.0));
-                    let edit = TextEdit::singleline(&mut rn.text)
-                        .id(rename_id())
-                        .frame(false)
-                        .font(font.clone())
-                        .vertical_align(Align::Center)
-                        .desired_width(inner.width());
-                    let r = put_edit(ui, inner, edit);
-                    if rn.just_started {
-                        rn.just_started = false;
-                        r.request_focus();
-                        // Preselect the name without its extension.
-                        let stem = if e.is_dir() {
-                            rn.text.chars().count()
-                        } else {
-                            match rn.text.rfind('.') {
-                                Some(i) if i > 0 => rn.text[..i].chars().count(),
-                                _ => rn.text.chars().count(),
-                            }
-                        };
-                        let mut state = TextEdit::load_state(ui.ctx(), rename_id()).unwrap_or_default();
-                        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(stem))));
-                        TextEdit::store_state(ui.ctx(), rename_id(), state);
-                    } else if r.lost_focus() {
-                        if ui.input(|i| i.key_pressed(Key::Escape)) {
-                            actions.push(Action::CancelRename);
-                        } else {
-                            actions.push(Action::CommitRename(rn.text.clone()));
-                        }
+            if icons_mode {
+                // Picture or icon on top, name underneath.
+                let art = Rect::from_min_size(pos2((cell.center().x - icon / 2.0).round(), cell.top() + 6.0), vec2(icon, icon));
+                let mut pictured = false;
+                if kind == fsx::Kind::Image && thumbs::supported(e.ext()) {
+                    let path = fsx::entry_path(&tab.path, e);
+                    if let Some(texture) = thumbs.get(&path, e.modified, e.size, &ctx) {
+                        let size = texture.size_vec2();
+                        let scale = (icon / size.x).min(icon / size.y).min(1.5);
+                        let r = Rect::from_center_size(art.center(), size * scale);
+                        let tint = if faded { Color32::WHITE.gamma_multiply(0.5) } else { Color32::WHITE };
+                        p.image(texture.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
+                        p.rect_stroke(r, 0.0, Stroke::new(1.0, pal.border), StrokeKind::Outside);
+                        pictured = true;
                     }
                 }
-            } else {
-                let name_r = line(name_l, cols.name_r - 10.0);
-                let used = text_in(&p, name_r, e.fname(), font.clone(), name_color, false);
-                // Search results also say where the item lives.
-                let parent = e.parent_rel();
-                if !parent.is_empty() {
+                if !pictured {
+                    icons::file(&p, kind, icons::centered(art, (icon * 0.72).round()), pal.dark, faded);
+                }
+                let text_top = art.bottom() + 5.0;
+                match tab.rename.as_mut() {
+                    Some(rn) if rename_row == Some(vi) => {
+                        let field = Rect::from_min_max(pos2(cell.left() + 4.0, text_top - 2.0), pos2(cell.right() - 4.0, text_top + 22.0));
+                        rename_field(ui, pal, field, rn, e.is_dir(), true, actions);
+                    }
+                    _ => {
+                        let label = tile_label(&p, e.fname(), small.clone(), name_color, cell.width() - 12.0);
+                        p.galley(pos2(cell.center().x, text_top), label, name_color);
+                    }
+                }
+                continue;
+            }
+
+            // Details row.
+            let y = cell.top();
+            let line = |l: f32, r: f32| Rect::from_min_max(pos2(l, y), pos2(r, y + ROW_H));
+            let icon_r = Rect::from_min_size(pos2(cols.left + 12.0, y), vec2(18.0, ROW_H));
+            icons::file(&p, kind, icons::centered(icon_r, 16.0), pal.dark, faded);
+            match tab.rename.as_mut() {
+                Some(rn) if rename_row == Some(vi) => {
+                    let field = Rect::from_min_max(pos2(name_l - 5.0, y + 2.0), pos2(cols.name_r - 8.0, y + ROW_H - 2.0));
+                    rename_field(ui, pal, field, rn, e.is_dir(), false, actions);
+                }
+                _ => {
+                    let used = text_in(&p, line(name_l, cols.name_r - 10.0), e.fname(), font.clone(), name_color, false);
+                    // Search results also say where the item lives.
+                    let parent = e.parent_rel();
                     let rest = line(name_l + used + 12.0, cols.name_r - 10.0);
-                    if rest.width() > 40.0 {
-                        text_in(&p, rest, parent, small.clone(), pal.faint.lerp_to_gamma(pal.dim, 0.5), false);
+                    if !parent.is_empty() && rest.width() > 40.0 {
+                        text_in(&p, rest, parent, small.clone(), dim, false);
                     }
                 }
             }
-
             if let Some((l, r)) = cols.date {
                 text_in(&p, line(l + 10.0, r - 8.0), &fsx::fmt_time(e.modified), small.clone(), pal.dim, false);
             }
@@ -892,8 +1099,63 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
     }
 }
 
-fn context_menu(ui: &mut Ui, tab: &Tab, can_paste: bool, show_hidden: bool, actions: &mut Vec<Action>) {
-    ui.set_min_width(220.0);
+/// Finishes or continues a drag of files: drop on release, hand over to the
+/// operating system once the pointer leaves the window, and draw the label
+/// that follows the pointer.
+fn drag_feedback(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
+    let Some(drag) = &app.drag else { return };
+    let (down, pos, copy, escape) =
+        ctx.input(|i| (i.pointer.primary_down(), i.pointer.latest_pos(), i.modifiers.command, i.key_pressed(Key::Escape)));
+    if escape {
+        app.drag = None;
+        return;
+    }
+    if !down {
+        if let Some(dest) = drag.target.clone() {
+            actions.push(Action::DropInto { sources: drag.paths.clone(), dest, copy });
+        }
+        app.drag = None;
+        return;
+    }
+    let Some(pos) = pos.filter(|p| ctx.content_rect().contains(*p)) else {
+        // Outside the window: from here on it is a drag between applications.
+        if cfg!(windows) && !app.selftest {
+            actions.push(Action::DragOut(drag.paths.clone()));
+            app.drag = None;
+        }
+        return;
+    };
+
+    let n = drag.paths.len();
+    let what = if n == 1 { platform::display_name(&drag.paths[0]) } else { format!("{n} items") };
+    let label = match &drag.target {
+        Some(dest) => format!("{} {what} to {}", if copy { "Copy" } else { "Move" }, platform::display_name(dest)),
+        None => what,
+    };
+    ctx.set_cursor_icon(match (&drag.target, copy) {
+        (Some(_), true) => CursorIcon::Copy,
+        (Some(_), false) => CursorIcon::Move,
+        (None, _) => CursorIcon::Grabbing,
+    });
+    let p = ctx.layer_painter(egui::LayerId::new(egui::Order::Tooltip, egui::Id::new("blitz-drag")));
+    let galley = p.layout_no_wrap(label, FontId::proportional(12.5), pal.text);
+    let pill = Rect::from_min_size(pos + vec2(14.0, 16.0), galley.size() + vec2(18.0, 10.0));
+    p.rect_filled(pill, 6.0, pal.panel);
+    p.rect_stroke(pill, 6.0, Stroke::new(1.0, if drag.target.is_some() { pal.accent } else { pal.border }), StrokeKind::Inside);
+    p.galley(pill.min + vec2(9.0, 5.0), galley, pal.text);
+    ctx.request_repaint();
+}
+
+/// What the context menu needs to know besides the tab.
+struct MenuInfo {
+    can_paste: bool,
+    show_hidden: bool,
+    undo: Option<String>,
+    icons: bool,
+}
+
+fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Action>) {
+    ui.set_min_width(230.0);
     let mut item = |ui: &mut Ui, label: &str, shortcut: &str, enabled: bool, action: Action| {
         if ui.add_enabled(enabled, Button::new(label).shortcut_text(shortcut)).clicked() {
             actions.push(action);
@@ -926,17 +1188,28 @@ fn context_menu(ui: &mut Ui, tab: &Tab, can_paste: bool, show_hidden: bool, acti
         item(ui, "Properties", "Alt+Enter", true, Action::Properties);
     } else {
         let here = in_folder && !searching;
+        let undo = match &info.undo {
+            Some(what) => format!("Undo {what}"),
+            None => "Undo".to_string(),
+        };
+        item(ui, &undo, "Ctrl+Z", info.undo.is_some(), Action::Undo);
+        ui.separator();
         item(ui, "New folder", "Ctrl+Shift+N", here, Action::NewFolder);
         item(ui, "New file", "", here, Action::NewFile);
         ui.separator();
-        item(ui, "Paste", "Ctrl+V", here && can_paste, Action::Paste);
+        item(ui, "Paste", "Ctrl+V", here && info.can_paste, Action::Paste);
         item(ui, "Select all", "Ctrl+A", !tab.view.is_empty(), Action::SelectAll);
         ui.separator();
+        if info.icons {
+            item(ui, "View as details", "Ctrl+1", true, Action::SetView(ViewMode::Details));
+        } else {
+            item(ui, "View as icons", "Ctrl+2", true, Action::SetView(ViewMode::Icons));
+        }
+        item(ui, if info.show_hidden { "Hide hidden items" } else { "Show hidden items" }, "Ctrl+H", true, Action::ToggleHidden);
         item(ui, "Refresh", "F5", true, Action::Refresh);
-        item(ui, if show_hidden { "Hide hidden items" } else { "Show hidden items" }, "Ctrl+H", true, Action::ToggleHidden);
+        ui.separator();
         item(ui, "Open terminal here", "", in_folder, Action::Terminal);
         item(ui, "Copy folder path", "", in_folder, Action::CopyPath);
-        ui.separator();
         item(ui, "Properties", "Alt+Enter", in_folder, Action::Properties);
     }
 }

@@ -354,6 +354,67 @@ pub fn open_terminal(dir: &Path) -> Result<(), String> {
     }
 }
 
+// ------------------------- Dragging files out ------------------------------
+
+/// Runs an operating-system drag-and-drop with `paths` as the payload, so
+/// they can be dropped on any other application. Blocks until the drop (or
+/// cancel). Returns false if no OS drag could be started.
+///
+/// Windows: the shell builds the data object for us (every format other
+/// programs expect, not just a file list) and supplies the default drop
+/// source, so there is no hand-written COM object here.
+#[cfg(windows)]
+pub fn start_os_drag(paths: &[PathBuf]) -> bool {
+    use windows::Win32::System::Ole::{DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, IDropSource};
+    use windows::Win32::UI::Shell::SHDoDragDrop;
+    use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+    let Some(data) = file_data_object(paths) else { return false };
+    // SAFETY: called on the UI thread, where the windowing layer has already
+    // initialised OLE; `data` stays alive for the whole (modal) call.
+    unsafe {
+        let window = GetForegroundWindow();
+        let effects = DROPEFFECT_COPY | DROPEFFECT_MOVE | DROPEFFECT_LINK;
+        let _ = SHDoDragDrop(Some(window), &data, None::<&IDropSource>, effects);
+    }
+    true
+}
+
+/// A shell data object describing `paths`, as Explorer itself would offer them.
+#[cfg(windows)]
+fn file_data_object(paths: &[PathBuf]) -> Option<windows::Win32::System::Com::IDataObject> {
+    use windows::Win32::System::Com::{IBindCtx, IDataObject};
+    use windows::Win32::UI::Shell::Common::ITEMIDLIST;
+    use windows::Win32::UI::Shell::{BHID_DataObject, ILCreateFromPathW, ILFree, SHCreateShellItemArrayFromIDLists};
+    use windows::core::HSTRING;
+
+    // SAFETY: every ID list created here is freed below, after the item
+    // array (which copies them) has been built.
+    unsafe {
+        let owned: Vec<*mut ITEMIDLIST> = paths
+            .iter()
+            .map(|p| ILCreateFromPathW(&HSTRING::from(p.as_os_str())))
+            .filter(|pidl| !pidl.is_null())
+            .collect();
+        if owned.is_empty() {
+            return None;
+        }
+        let borrowed: Vec<*const ITEMIDLIST> = owned.iter().map(|p| *p as *const ITEMIDLIST).collect();
+        let array = SHCreateShellItemArrayFromIDLists(&borrowed);
+        for pidl in owned {
+            ILFree(Some(pidl as *const ITEMIDLIST));
+        }
+        array.ok()?.BindToHandler::<_, IDataObject>(None::<&IBindCtx>, &BHID_DataObject).ok()
+    }
+}
+
+/// Elsewhere there is no portable way to start an OS drag from this kind of
+/// window, so drags stay inside the application.
+#[cfg(not(windows))]
+pub fn start_os_drag(_paths: &[PathBuf]) -> bool {
+    false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -405,5 +466,46 @@ mod tests {
             assert_eq!(display_name(Path::new("/")), "/");
             assert_eq!(display_name(Path::new("/etc")), "etc");
         }
+    }
+
+    /// The object handed to other applications during a drag must carry the
+    /// dragged files in the standard file-list format.
+    #[cfg(windows)]
+    #[test]
+    fn drag_payload_lists_the_files() {
+        use windows::Win32::System::Com::{DVASPECT_CONTENT, FORMATETC, TYMED_HGLOBAL};
+        use windows::Win32::System::Ole::{CF_HDROP, OleInitialize, ReleaseStgMedium};
+        use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
+
+        let dir = std::env::temp_dir().join(format!("blitz-drag-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let files = [dir.join("one.txt"), dir.join("two words.txt")];
+        for f in &files {
+            std::fs::write(f, b"x").unwrap();
+        }
+        let mut seen = Vec::new();
+        // SAFETY: plain COM calls on this thread; the medium is released after use.
+        unsafe {
+            let _ = OleInitialize(None);
+            let data = file_data_object(&files).expect("shell data object");
+            let format = FORMATETC {
+                cfFormat: CF_HDROP.0,
+                ptd: std::ptr::null_mut(),
+                dwAspect: DVASPECT_CONTENT.0,
+                lindex: -1,
+                tymed: TYMED_HGLOBAL.0 as u32,
+            };
+            let mut medium = data.GetData(&format).expect("file list format");
+            let drop = HDROP(medium.u.hGlobal.0);
+            let count = DragQueryFileW(drop, u32::MAX, None);
+            for i in 0..count {
+                let mut buf = [0u16; 1024];
+                let len = DragQueryFileW(drop, i, Some(&mut buf)) as usize;
+                seen.push(PathBuf::from(String::from_utf16_lossy(&buf[..len])));
+            }
+            ReleaseStgMedium(&mut medium);
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!(seen, files);
     }
 }
