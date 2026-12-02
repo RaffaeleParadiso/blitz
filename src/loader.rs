@@ -1,0 +1,287 @@
+//! Background workers that feed the UI: directory loads, recursive search
+//! and folder-size totals. The UI thread never blocks on the disk; it only
+//! drains channels and atomics.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{Receiver, Sender, channel};
+use std::time::{Duration, Instant};
+
+use eframe::egui::Context;
+use ignore::{WalkBuilder, WalkState};
+
+use crate::fsx::{self, Entry, F_DIR, F_HIDDEN, F_SYMLINK, Matcher, NO_TIME};
+
+pub const MAX_SEARCH_RESULTS: usize = 200_000;
+
+pub enum Msg {
+    Chunk(Vec<Entry>),
+    Done { error: Option<String>, elapsed: Duration, truncated: bool },
+}
+
+/// A running load. Dropping it cancels the worker.
+pub struct Load {
+    pub rx: Receiver<Msg>,
+    cancel: Arc<AtomicBool>,
+}
+
+impl Drop for Load {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Relaxed);
+    }
+}
+
+/// Lists one directory (or the drive list when `path` is empty).
+pub fn list(path: PathBuf, ctx: Context) -> Load {
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    std::thread::Builder::new()
+        .name("lister".into())
+        .spawn(move || {
+            let t0 = Instant::now();
+            let result = if path.as_os_str().is_empty() {
+                #[cfg(windows)]
+                let _ = tx.send(Msg::Chunk(crate::platform::drive_entries()));
+                Ok(())
+            } else {
+                fsx::list_dir(&path, &flag, &mut |batch| {
+                    let _ = tx.send(Msg::Chunk(batch));
+                    ctx.request_repaint();
+                })
+            };
+            let _ = tx.send(Msg::Done {
+                error: result.err().map(|e| friendly_io_error(&e)),
+                elapsed: t0.elapsed(),
+                truncated: false,
+            });
+            ctx.request_repaint();
+        })
+        .expect("spawn lister thread");
+    Load { rx, cancel }
+}
+
+fn friendly_io_error(e: &std::io::Error) -> String {
+    use std::io::ErrorKind::*;
+    match e.kind() {
+        NotFound => "This folder does not exist.".to_string(),
+        PermissionDenied => "You don't have permission to open this folder.".to_string(),
+        NotADirectory => "This is not a folder.".to_string(),
+        _ => e.to_string(),
+    }
+}
+
+/// Per-thread result buffer for the parallel walker; flushes what is left
+/// when the walker thread finishes.
+struct Flusher {
+    buf: Vec<Entry>,
+    last: Instant,
+    tx: Sender<Msg>,
+    ctx: Context,
+}
+
+impl Flusher {
+    fn push(&mut self, e: Entry) {
+        self.buf.push(e);
+        if self.buf.len() >= 512 || self.last.elapsed() > Duration::from_millis(40) {
+            self.flush();
+        }
+    }
+    fn flush(&mut self) {
+        if !self.buf.is_empty() {
+            let _ = self.tx.send(Msg::Chunk(std::mem::take(&mut self.buf)));
+            self.ctx.request_repaint();
+        }
+        self.last = Instant::now();
+    }
+}
+
+impl Drop for Flusher {
+    fn drop(&mut self) {
+        self.flush();
+    }
+}
+
+fn dirent_hidden(d: &ignore::DirEntry) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        d.metadata().map(|m| m.file_attributes() & 0x2 != 0).unwrap_or(false)
+    }
+    #[cfg(unix)]
+    {
+        d.file_name().as_encoded_bytes().first() == Some(&b'.')
+    }
+}
+
+fn walker(root: &Path, show_hidden: bool) -> ignore::WalkParallel {
+    let threads = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(4).min(16);
+    let is_fs_root = root == Path::new("/");
+    WalkBuilder::new(root)
+        .standard_filters(false)
+        .hidden(false)
+        .follow_links(false)
+        .threads(threads)
+        .filter_entry(move |d| {
+            if d.depth() == 0 {
+                return true;
+            }
+            if !show_hidden && dirent_hidden(d) {
+                return false;
+            }
+            // Never descend into the kernel's virtual trees when searching "/".
+            if is_fs_root && d.depth() == 1 {
+                let n = d.file_name();
+                if n == "proc" || n == "sys" || n == "dev" {
+                    return false;
+                }
+            }
+            true
+        })
+        .build_parallel()
+}
+
+/// Recursive name search below `root`, on all cores, streaming matches.
+/// Result entries carry their path relative to `root` in `Entry::name`.
+pub fn search(root: PathBuf, query: String, show_hidden: bool, ctx: Context) -> Load {
+    let (tx, rx) = channel();
+    let cancel = Arc::new(AtomicBool::new(false));
+    let flag = cancel.clone();
+    std::thread::Builder::new()
+        .name("search".into())
+        .spawn(move || {
+            let t0 = Instant::now();
+            let matcher = Matcher::new(&query);
+            let found = Arc::new(AtomicUsize::new(0));
+            let truncated = Arc::new(AtomicBool::new(false));
+            walker(&root, show_hidden).run(|| {
+                let mut out = Flusher { buf: Vec::new(), last: Instant::now(), tx: tx.clone(), ctx: ctx.clone() };
+                let (flag, matcher, root) = (flag.clone(), matcher.clone(), root.clone());
+                let (found, truncated) = (found.clone(), truncated.clone());
+                Box::new(move |res| {
+                    if flag.load(Ordering::Relaxed) {
+                        return WalkState::Quit;
+                    }
+                    let Ok(d) = res else { return WalkState::Continue };
+                    if d.depth() == 0 {
+                        return WalkState::Continue;
+                    }
+                    let name = d.file_name().to_string_lossy();
+                    if !matcher.matches(&name) {
+                        return WalkState::Continue;
+                    }
+                    if found.fetch_add(1, Ordering::Relaxed) >= MAX_SEARCH_RESULTS {
+                        truncated.store(true, Ordering::Relaxed);
+                        return WalkState::Quit;
+                    }
+                    let Ok(rel) = d.path().strip_prefix(&root) else { return WalkState::Continue };
+                    let rel = rel.to_string_lossy().into_owned();
+                    let name_start = (rel.len() - name.len().min(rel.len())) as u32;
+                    let mut flags = 0u8;
+                    let ft = d.file_type();
+                    if ft.is_some_and(|t| t.is_dir()) {
+                        flags |= F_DIR;
+                    }
+                    if ft.is_some_and(|t| t.is_symlink()) {
+                        flags |= F_SYMLINK;
+                    }
+                    if dirent_hidden(&d) {
+                        flags |= F_HIDDEN;
+                    }
+                    let (mut size, mut modified) = (0, NO_TIME);
+                    if let Ok(md) = d.metadata() {
+                        if !md.is_dir() {
+                            size = md.len();
+                        }
+                        modified = unix_mtime(&md);
+                    }
+                    let mut e = Entry::new(rel, size, modified, flags);
+                    e.name_start = name_start;
+                    out.push(e);
+                    WalkState::Continue
+                })
+            });
+            let _ = tx.send(Msg::Done {
+                error: None,
+                elapsed: t0.elapsed(),
+                truncated: truncated.load(Ordering::Relaxed),
+            });
+            ctx.request_repaint();
+        })
+        .expect("spawn search thread");
+    Load { rx, cancel }
+}
+
+pub fn unix_mtime(md: &std::fs::Metadata) -> i64 {
+    match md.modified() {
+        Ok(t) => match t.duration_since(std::time::UNIX_EPOCH) {
+            Ok(d) => d.as_secs() as i64,
+            Err(e) => -(e.duration().as_secs() as i64),
+        },
+        Err(_) => NO_TIME,
+    }
+}
+
+/// Live totals for the Properties dialog, filled in by a background walk.
+#[derive(Default)]
+pub struct SizeJob {
+    pub bytes: AtomicU64,
+    pub files: AtomicU64,
+    pub dirs: AtomicU64,
+    pub done: AtomicBool,
+    pub cancel: AtomicBool,
+}
+
+/// Totals the size of `paths` (recursing into folders) on all cores.
+pub fn measure(paths: Vec<PathBuf>, ctx: Context) -> Arc<SizeJob> {
+    let job = Arc::new(SizeJob::default());
+    let j = job.clone();
+    std::thread::Builder::new()
+        .name("measure".into())
+        .spawn(move || {
+            for p in paths {
+                if j.cancel.load(Ordering::Relaxed) {
+                    break;
+                }
+                let Ok(md) = std::fs::symlink_metadata(&p) else { continue };
+                if !md.is_dir() {
+                    j.bytes.fetch_add(md.len(), Ordering::Relaxed);
+                    j.files.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                j.dirs.fetch_add(1, Ordering::Relaxed);
+                walker(&p, true).run(|| {
+                    let j = j.clone();
+                    let ctx = ctx.clone();
+                    let mut n = 0u32;
+                    Box::new(move |res| {
+                        if j.cancel.load(Ordering::Relaxed) {
+                            return WalkState::Quit;
+                        }
+                        let Ok(d) = res else { return WalkState::Continue };
+                        if d.depth() == 0 {
+                            return WalkState::Continue;
+                        }
+                        if d.file_type().is_some_and(|t| t.is_dir()) {
+                            j.dirs.fetch_add(1, Ordering::Relaxed);
+                        } else {
+                            j.files.fetch_add(1, Ordering::Relaxed);
+                            if let Ok(md) = d.metadata() {
+                                j.bytes.fetch_add(md.len(), Ordering::Relaxed);
+                            }
+                        }
+                        n += 1;
+                        if n % 4096 == 0 {
+                            ctx.request_repaint();
+                        }
+                        WalkState::Continue
+                    })
+                });
+            }
+            j.done.store(true, Ordering::Relaxed);
+            ctx.request_repaint();
+        })
+        .expect("spawn measure thread");
+    job
+}

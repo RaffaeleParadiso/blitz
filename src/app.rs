@@ -1,0 +1,1161 @@
+//! Application state and behaviour: polling the background workers, keyboard
+//! handling, and carrying out the actions the UI asks for. Drawing lives in
+//! `view.rs`.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, Sender, TryRecvError, channel};
+use std::time::{Duration, Instant};
+
+use eframe::egui::{self, Color32, Context, Event, Id, Key, PointerButton, Theme, ViewportCommand};
+
+use crate::fsx::{self, NEED_WIDE_FONTS, SortKey};
+use crate::loader::{self, SizeJob};
+use crate::ops::{self, OpKind};
+use crate::platform::{self, Place, SidebarMsg};
+use crate::tab::{DirCache, Tab};
+use crate::{fonts, view};
+
+/// Colours for one theme. Everything the custom-painted UI uses comes from here.
+#[derive(Clone, Copy)]
+pub struct Pal {
+    pub dark: bool,
+    /// File list background.
+    pub bg: Color32,
+    /// Toolbar, sidebar and status bar.
+    pub panel: Color32,
+    /// Tab strip.
+    pub chrome: Color32,
+    /// Text fields.
+    pub field: Color32,
+    pub border: Color32,
+    pub text: Color32,
+    pub dim: Color32,
+    pub faint: Color32,
+    pub accent: Color32,
+    pub sel: Color32,
+    pub hover: Color32,
+    pub error: Color32,
+}
+
+impl Pal {
+    pub fn new(dark: bool) -> Self {
+        if dark {
+            Pal {
+                dark,
+                bg: Color32::from_rgb(0x1B, 0x1C, 0x1F),
+                panel: Color32::from_rgb(0x23, 0x24, 0x28),
+                chrome: Color32::from_rgb(0x16, 0x17, 0x19),
+                field: Color32::from_rgb(0x18, 0x19, 0x1C),
+                border: Color32::from_rgb(0x34, 0x35, 0x3B),
+                text: Color32::from_rgb(0xE4, 0xE5, 0xE9),
+                dim: Color32::from_rgb(0x9C, 0x9E, 0xA8),
+                faint: Color32::from_rgb(0x5C, 0x5E, 0x66),
+                accent: Color32::from_rgb(0x5B, 0x9C, 0xFF),
+                sel: Color32::from_rgb(0x2A, 0x3F, 0x63),
+                hover: Color32::from_rgb(0x2A, 0x2B, 0x30),
+                error: Color32::from_rgb(0xF0, 0x7A, 0x6E),
+            }
+        } else {
+            Pal {
+                dark,
+                bg: Color32::WHITE,
+                panel: Color32::from_rgb(0xF4, 0xF5, 0xF7),
+                chrome: Color32::from_rgb(0xE6, 0xE8, 0xEC),
+                field: Color32::WHITE,
+                border: Color32::from_rgb(0xD9, 0xDB, 0xE0),
+                text: Color32::from_rgb(0x1D, 0x1E, 0x22),
+                dim: Color32::from_rgb(0x66, 0x69, 0x73),
+                faint: Color32::from_rgb(0xB4, 0xB7, 0xBF),
+                accent: Color32::from_rgb(0x16, 0x68, 0xDC),
+                sel: Color32::from_rgb(0xD3, 0xE5, 0xFD),
+                hover: Color32::from_rgb(0xEC, 0xEE, 0xF2),
+                error: Color32::from_rgb(0xC6, 0x3B, 0x2E),
+            }
+        }
+    }
+
+    pub fn of(ctx: &Context) -> Self {
+        Self::new(ctx.style().visuals.dark_mode)
+    }
+}
+
+/// Things the UI asks for. Collected while drawing, applied afterwards, so
+/// the drawing code never needs to mutate the whole app.
+pub enum Action {
+    Navigate(PathBuf),
+    NavigateTyped(String),
+    NewTabAt(PathBuf),
+    Back,
+    Forward,
+    Up,
+    Refresh,
+    OpenSelection,
+    OpenRow(usize),
+    OpenLocation,
+    NewTab,
+    CloseTab(usize),
+    SwitchTab(usize),
+    Copy,
+    Cut,
+    Paste,
+    Delete { permanent: bool },
+    ConfirmedDelete(Vec<PathBuf>),
+    Rename,
+    CommitRename(String),
+    CancelRename,
+    NewFolder,
+    NewFile,
+    SelectAll,
+    Properties,
+    CopyPath,
+    Terminal,
+    ToggleHidden,
+    EditAddress,
+    FocusSearch,
+    FilterChanged,
+    DeepSearch,
+    ClearSearch,
+    Sort(SortKey),
+    CloseDialog,
+    CancelOp(usize),
+}
+
+pub struct Props {
+    pub title: String,
+    pub rows: Vec<(&'static str, String)>,
+    pub has_dirs: bool,
+    pub job: Arc<SizeJob>,
+}
+
+pub enum Dialog {
+    ConfirmDelete(Vec<PathBuf>),
+    Properties(Props),
+    Errors { title: String, lines: Vec<String> },
+}
+
+pub struct Toast {
+    pub text: String,
+    pub error: bool,
+    until: Instant,
+}
+
+#[derive(Default)]
+pub struct Sidebar {
+    pub places: Vec<Place>,
+    pub drives: Vec<Place>,
+    pub extra_title: &'static str,
+    pub extra: Vec<Place>,
+}
+
+/// Rubber-band selection in progress (start point in list-content coordinates).
+pub struct Band {
+    pub start: egui::Vec2,
+    pub additive: bool,
+}
+
+/// Scripted steps for the self-test mode (see `main.rs`): they drive the real
+/// UI with synthetic input so behaviour can be checked from screenshots.
+pub enum Hook {
+    Select(usize),
+    Filter(String),
+    Deep,
+    Props,
+    Rename,
+    Hidden,
+    /// Mouse click at a position in points, with modifiers; `count` 2 is a double click.
+    Click { pos: egui::Pos2, button: PointerButton, modifiers: egui::Modifiers, count: u8 },
+    Drag(egui::Pos2, egui::Pos2),
+    Key(egui::Modifiers, Key),
+    Type(String),
+    Wait(u32),
+    Shot(PathBuf),
+}
+
+/// Input events to feed into one frame.
+struct Injected {
+    events: Vec<Event>,
+    modifiers: egui::Modifiers,
+}
+
+#[derive(Default)]
+pub struct Options {
+    pub start: Option<PathBuf>,
+    pub dark: Option<bool>,
+    pub screenshot: Option<PathBuf>,
+    pub hooks: Vec<Hook>,
+}
+
+struct Shot {
+    path: PathBuf,
+    settle: u32,
+    requested: bool,
+}
+
+pub struct App {
+    pub tabs: Vec<Tab>,
+    pub active: usize,
+    next_tab_id: u64,
+    cache: DirCache,
+    pub show_hidden: bool,
+
+    pub side: Sidebar,
+    side_tx: Sender<SidebarMsg>,
+    side_rx: Receiver<SidebarMsg>,
+
+    clip: Option<arboard::Clipboard>,
+    /// Our own copy of the last copied paths, for systems without a file clipboard.
+    local_clip: Vec<PathBuf>,
+    os_clip_ok: bool,
+    /// Paths marked by Cut (drawn faded; pasting them moves instead of copies).
+    pub cut: HashSet<PathBuf>,
+
+    pub ops: Vec<ops::Running>,
+    pub toast: Option<Toast>,
+    notes_tx: Sender<String>,
+    notes_rx: Receiver<String>,
+    pub dialog: Option<Dialog>,
+
+    pub address_edit: Option<String>,
+    pub address_focus: bool,
+    pub focus_search: bool,
+    /// Widths of the Date, Type and Size columns.
+    pub col_w: [f32; 3],
+    pub band: Option<Band>,
+    pub page_rows: usize,
+
+    watch_tx: Sender<Option<PathBuf>>,
+    watched: Option<PathBuf>,
+    fs_dirty: Arc<AtomicBool>,
+    refresh_at: Option<Instant>,
+    last_auto_refresh: Instant,
+
+    v_down: bool,
+    wide_fonts: bool,
+    last_title: String,
+    hooks: Vec<Hook>,
+    inject: std::collections::VecDeque<Injected>,
+    pending_shot: Option<PathBuf>,
+    shot: Option<Shot>,
+}
+
+pub fn address_id() -> Id {
+    Id::new("blitz-address")
+}
+pub fn search_id() -> Id {
+    Id::new("blitz-search")
+}
+pub fn rename_id() -> Id {
+    Id::new("blitz-rename")
+}
+
+/// True while one of our text fields has keyboard focus.
+pub fn text_focused(ctx: &Context) -> bool {
+    ctx.memory(|m| m.focused()).is_some_and(|id| id == address_id() || id == search_id() || id == rename_id())
+}
+
+impl App {
+    pub fn new(cc: &eframe::CreationContext<'_>, opts: Options) -> Self {
+        let ctx = &cc.egui_ctx;
+        view::setup_style(ctx);
+        fonts::install_base(ctx);
+        if let Some(dark) = opts.dark {
+            ctx.set_theme(if dark { Theme::Dark } else { Theme::Light });
+        }
+
+        let (side_tx, side_rx) = channel();
+        platform::scan_sidebar(side_tx.clone(), ctx.clone());
+        let (notes_tx, notes_rx) = channel();
+        let fs_dirty = Arc::new(AtomicBool::new(false));
+        let watch_tx = spawn_watcher(fs_dirty.clone(), ctx.clone());
+
+        let mut cache = DirCache::default();
+        let start = opts.start.unwrap_or_else(platform::home_dir);
+        let first = Tab::new(1, start, &mut cache, ctx);
+
+        App {
+            tabs: vec![first],
+            active: 0,
+            next_tab_id: 2,
+            cache,
+            show_hidden: false,
+            side: Sidebar::default(),
+            side_tx,
+            side_rx,
+            clip: None,
+            local_clip: Vec::new(),
+            os_clip_ok: false,
+            cut: HashSet::new(),
+            ops: Vec::new(),
+            toast: None,
+            notes_tx,
+            notes_rx,
+            dialog: None,
+            address_edit: None,
+            address_focus: false,
+            focus_search: false,
+            col_w: [150.0, 150.0, 90.0],
+            band: None,
+            page_rows: 20,
+            watch_tx,
+            watched: None,
+            fs_dirty,
+            refresh_at: None,
+            last_auto_refresh: Instant::now(),
+            v_down: false,
+            wide_fonts: false,
+            last_title: String::new(),
+            hooks: opts.hooks,
+            inject: Default::default(),
+            pending_shot: None,
+            shot: opts.screenshot.map(|path| Shot { path, settle: 0, requested: false }),
+        }
+    }
+
+    pub fn tab(&self) -> &Tab {
+        &self.tabs[self.active]
+    }
+
+    fn tab_mut(&mut self) -> &mut Tab {
+        &mut self.tabs[self.active]
+    }
+
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast { text: text.into(), error: false, until: Instant::now() + Duration::from_secs(4) });
+    }
+
+    pub fn complain(&mut self, text: impl Into<String>) {
+        self.toast = Some(Toast { text: text.into(), error: true, until: Instant::now() + Duration::from_secs(7) });
+    }
+
+    // ------------------------------------------------------------------
+    // Per-frame housekeeping
+    // ------------------------------------------------------------------
+
+    fn poll(&mut self, ctx: &Context) {
+        while let Ok(msg) = self.side_rx.try_recv() {
+            match msg {
+                SidebarMsg::Places(p) => self.side.places = p,
+                SidebarMsg::Drives(d) => self.side.drives = d,
+                SidebarMsg::Extra(title, e) => {
+                    self.side.extra_title = title;
+                    self.side.extra = e;
+                }
+            }
+        }
+        while let Ok(note) = self.notes_rx.try_recv() {
+            self.complain(note);
+        }
+
+        let hidden = self.show_hidden;
+        for tab in &mut self.tabs {
+            tab.poll(hidden);
+        }
+
+        // Finished file operations.
+        let mut i = 0;
+        while i < self.ops.len() {
+            match self.ops[i].rx.try_recv() {
+                Ok(done) => {
+                    let op = self.ops.remove(i);
+                    self.op_finished(op, done, ctx);
+                }
+                Err(TryRecvError::Empty) => i += 1,
+                Err(TryRecvError::Disconnected) => {
+                    self.ops.remove(i);
+                }
+            }
+        }
+        if !self.ops.is_empty() {
+            ctx.request_repaint_after(Duration::from_millis(100));
+        }
+
+        // Keep the folder watcher pointed at the active tab.
+        let want = Some(self.tab().path.clone()).filter(|p| !p.as_os_str().is_empty());
+        if want != self.watched {
+            let _ = self.watch_tx.send(want.clone());
+            self.watched = want;
+            self.fs_dirty.store(false, Ordering::Relaxed);
+            self.refresh_at = None;
+        }
+
+        // The folder changed on disk: refresh shortly, but never in a tight loop.
+        if self.fs_dirty.swap(false, Ordering::Relaxed) && self.refresh_at.is_none() {
+            self.refresh_at = Some(Instant::now() + Duration::from_millis(150));
+        }
+        if let Some(at) = self.refresh_at {
+            let tab = &self.tabs[self.active];
+            let gap = (tab.load_time.unwrap_or_default() * 20).max(Duration::from_millis(400));
+            let earliest = at.max(self.last_auto_refresh + gap);
+            let now = Instant::now();
+            let busy = tab.loading || tab.rename.is_some() || tab.search.is_some() || self.band.is_some();
+            if now >= earliest && !busy {
+                self.refresh_at = None;
+                self.last_auto_refresh = now;
+                self.tabs[self.active].refresh(ctx);
+            } else if tab.search.is_some() {
+                self.refresh_at = None;
+            } else {
+                ctx.request_repaint_after(earliest.saturating_duration_since(now).max(Duration::from_millis(50)));
+            }
+        }
+
+        if !self.wide_fonts && NEED_WIDE_FONTS.load(Ordering::Relaxed) {
+            self.wide_fonts = true;
+            fonts::load_wide(ctx.clone());
+        }
+
+        if let Some(t) = &self.toast {
+            let now = Instant::now();
+            if now >= t.until {
+                self.toast = None;
+            } else {
+                ctx.request_repaint_after(t.until - now);
+            }
+        }
+    }
+
+    fn op_finished(&mut self, op: ops::Running, done: ops::Finished, ctx: &Context) {
+        let n = op.progress.done_items.load(Ordering::Relaxed);
+        if !done.errors.is_empty() {
+            self.dialog = Some(Dialog::Errors { title: format!("{} finished with problems", op.title), lines: done.errors });
+        } else if done.cancelled {
+            self.say(format!("{} cancelled", op.title));
+        } else if n > 0 {
+            let verb = match op.title {
+                "Copying" => "Copied",
+                "Moving" => "Moved",
+                "Deleting" => "Deleted",
+                _ => "Done:",
+            };
+            self.say(format!("{verb} {} item{}", fsx::fmt_count(n), if n == 1 { "" } else { "s" }));
+        }
+        let active = self.active;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if tab.search.is_some() {
+                continue;
+            }
+            if i == active && Some(&tab.path) == op.affects.as_ref() && !done.created.is_empty() {
+                tab.select_when_loaded(done.created.clone(), false);
+            }
+            tab.refresh(ctx);
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Keyboard and mouse shortcuts
+    // ------------------------------------------------------------------
+
+    fn keyboard(&mut self, ctx: &Context, actions: &mut Vec<Action>) {
+        let typing = text_focused(ctx);
+        let modal = self.dialog.is_some();
+        let (events, mods) = ctx.input(|i| (i.events.clone(), i.modifiers));
+        let hidden = self.show_hidden;
+
+        for ev in &events {
+            match ev {
+                Event::Key { key, pressed: true, modifiers: m, .. } => {
+                    let (ctrl, shift, alt) = (m.command, m.shift, m.alt);
+                    if *key == Key::V {
+                        self.v_down = true;
+                    }
+                    if modal {
+                        continue;
+                    }
+                    // Shortcuts that work even while typing in a text field.
+                    let global = match key {
+                        Key::T if ctrl => Some(Action::NewTab),
+                        Key::W if ctrl => Some(Action::CloseTab(self.active)),
+                        Key::Tab if ctrl => {
+                            let n = self.tabs.len();
+                            Some(Action::SwitchTab(if shift { (self.active + n - 1) % n } else { (self.active + 1) % n }))
+                        }
+                        Key::L if ctrl => Some(Action::EditAddress),
+                        Key::D if alt => Some(Action::EditAddress),
+                        Key::F4 => Some(Action::EditAddress),
+                        Key::F if ctrl => Some(Action::FocusSearch),
+                        Key::E if ctrl => Some(Action::FocusSearch),
+                        Key::F3 => Some(Action::FocusSearch),
+                        Key::F5 => Some(Action::Refresh),
+                        Key::R if ctrl => Some(Action::Refresh),
+                        Key::ArrowLeft if alt => Some(Action::Back),
+                        Key::ArrowRight if alt => Some(Action::Forward),
+                        Key::ArrowUp if alt => Some(Action::Up),
+                        _ => None,
+                    };
+                    if let Some(a) = global {
+                        actions.push(a);
+                        continue;
+                    }
+                    if typing {
+                        continue;
+                    }
+                    // Shortcuts for the file list.
+                    let page = self.page_rows.max(1);
+                    let tab = &mut self.tabs[self.active];
+                    let n = tab.view.len();
+                    let cur = tab.focus;
+                    match key {
+                        Key::ArrowDown => tab.move_focus(cur.map_or(0, |f| f + 1), shift, ctrl),
+                        Key::ArrowUp => tab.move_focus(cur.map_or(0, |f| f.saturating_sub(1)), shift, ctrl),
+                        Key::PageDown => tab.move_focus(cur.map_or(0, |f| f + page), shift, ctrl),
+                        Key::PageUp => tab.move_focus(cur.map_or(0, |f| f.saturating_sub(page)), shift, ctrl),
+                        Key::Home => tab.move_focus(0, shift, ctrl),
+                        Key::End => tab.move_focus(n.saturating_sub(1), shift, ctrl),
+                        Key::Space if ctrl => {
+                            if let Some(f) = cur {
+                                tab.toggle(f);
+                            }
+                        }
+                        Key::Enter if alt => actions.push(Action::Properties),
+                        Key::Enter => actions.push(Action::OpenSelection),
+                        Key::Backspace => actions.push(Action::Back),
+                        Key::Delete => actions.push(Action::Delete { permanent: shift }),
+                        Key::F2 => actions.push(Action::Rename),
+                        Key::A if ctrl => actions.push(Action::SelectAll),
+                        Key::N if ctrl && shift => actions.push(Action::NewFolder),
+                        Key::H if ctrl => actions.push(Action::ToggleHidden),
+                        Key::Escape => {
+                            if !tab.filter.is_empty() || tab.search.is_some() {
+                                actions.push(Action::ClearSearch);
+                            } else {
+                                tab.clear_selection();
+                                tab.refilter(hidden);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                // The windowing layer swallows the Ctrl+V key press and only
+                // reports it when the clipboard holds text. Files on the
+                // clipboard produce nothing, so paste is recognised by its
+                // key release arriving without a matching press.
+                Event::Key { key: Key::V, pressed: false, .. } => {
+                    if !std::mem::take(&mut self.v_down) && !typing && !modal {
+                        actions.push(Action::Paste);
+                    }
+                }
+                Event::Copy if !typing && !modal => {
+                    actions.push(if mods.shift { Action::CopyPath } else { Action::Copy });
+                }
+                // On Windows, Shift+Delete arrives as a "cut" event.
+                Event::Cut if !typing && !modal => {
+                    if mods.shift && !mods.command {
+                        actions.push(Action::Delete { permanent: true });
+                    } else {
+                        actions.push(Action::Cut);
+                    }
+                }
+                Event::Text(text) if !typing && !modal && !mods.command && !mods.alt => {
+                    self.tabs[self.active].type_ahead(text);
+                }
+                _ => {}
+            }
+        }
+
+        // Mouse back / forward buttons.
+        let (back, forward) = ctx.input(|i| {
+            (i.pointer.button_pressed(PointerButton::Extra1), i.pointer.button_pressed(PointerButton::Extra2))
+        });
+        if back && !modal {
+            actions.push(Action::Back);
+        }
+        if forward && !modal {
+            actions.push(Action::Forward);
+        }
+
+        // Files dragged in from another application are copied here.
+        let dropped: Vec<PathBuf> = ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
+        if !dropped.is_empty() {
+            let tab = &self.tabs[self.active];
+            if tab.path.as_os_str().is_empty() || tab.search.is_some() {
+                self.complain("Open a folder first to drop files into it.");
+            } else {
+                let dest = tab.path.clone();
+                self.run_op(OpKind::Copy { sources: dropped, dest }, ctx);
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Actions
+    // ------------------------------------------------------------------
+
+    fn apply(&mut self, action: Action, ctx: &Context) {
+        let hidden = self.show_hidden;
+        match action {
+            Action::Navigate(path) => {
+                self.address_edit = None;
+                self.tabs[self.active].navigate(path, &mut self.cache, ctx, hidden);
+            }
+            Action::NavigateTyped(text) => {
+                let path = platform::normalize_input(&text);
+                // A file path opens its folder with the file selected.
+                let file = path.is_file().then(|| path.file_name().map(|n| n.to_string_lossy().into_owned())).flatten();
+                match (file, path.parent()) {
+                    (Some(name), Some(parent)) => {
+                        let tab = &mut self.tabs[self.active];
+                        tab.navigate(parent.to_path_buf(), &mut self.cache, ctx, hidden);
+                        tab.select_when_loaded(vec![name], false);
+                    }
+                    _ => self.tabs[self.active].navigate(path, &mut self.cache, ctx, hidden),
+                }
+            }
+            Action::NewTabAt(path) => self.open_tab(path, ctx),
+            Action::NewTab => self.open_tab(platform::home_dir(), ctx),
+            Action::CloseTab(i) => {
+                if self.tabs.len() <= 1 {
+                    ctx.send_viewport_cmd(ViewportCommand::Close);
+                } else if i < self.tabs.len() {
+                    self.tabs.remove(i);
+                    if self.active > i || self.active >= self.tabs.len() {
+                        self.active = self.active.saturating_sub(1);
+                    }
+                }
+            }
+            Action::SwitchTab(i) => {
+                if i < self.tabs.len() && i != self.active {
+                    self.active = i;
+                    self.address_edit = None;
+                    self.band = None;
+                    let tab = &mut self.tabs[i];
+                    if !tab.loading {
+                        tab.refresh(ctx);
+                    }
+                }
+            }
+            Action::Back => self.tabs[self.active].back(&mut self.cache, ctx, hidden),
+            Action::Forward => self.tabs[self.active].forward(&mut self.cache, ctx, hidden),
+            Action::Up => self.tabs[self.active].up(&mut self.cache, ctx, hidden),
+            Action::Refresh => {
+                self.tab_mut().refresh(ctx);
+                platform::scan_sidebar(self.side_tx.clone(), ctx.clone());
+            }
+            Action::OpenRow(vi) => {
+                if vi < self.tab().view.len() {
+                    self.open_row(vi, ctx);
+                }
+            }
+            Action::OpenSelection => {
+                if let Some(vi) = self.tab().single_selected() {
+                    self.open_row(vi, ctx);
+                } else {
+                    let tab = self.tab();
+                    let files: Vec<PathBuf> = (0..tab.view.len())
+                        .filter(|&vi| tab.entry(vi).selected && !tab.entry(vi).is_dir())
+                        .map(|vi| tab.entry_path(vi))
+                        .take(16)
+                        .collect();
+                    for f in files {
+                        self.launch(f);
+                    }
+                }
+            }
+            Action::OpenLocation => {
+                let Some(vi) = self.tab().single_selected() else { return };
+                let path = self.tab().entry_path(vi);
+                if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
+                    let name = name.to_string_lossy().into_owned();
+                    let tab = &mut self.tabs[self.active];
+                    tab.navigate(parent.to_path_buf(), &mut self.cache, ctx, hidden);
+                    tab.select_when_loaded(vec![name], false);
+                }
+            }
+            Action::Copy => self.copy_selection(false),
+            Action::Cut => self.copy_selection(true),
+            Action::Paste => self.paste(ctx),
+            Action::Delete { permanent } => {
+                let paths = self.tab().selected_paths();
+                if paths.is_empty() || self.tab().path.as_os_str().is_empty() {
+                    return;
+                }
+                if permanent {
+                    self.dialog = Some(Dialog::ConfirmDelete(paths));
+                } else {
+                    self.run_op(OpKind::Trash { paths }, ctx);
+                }
+            }
+            Action::ConfirmedDelete(paths) => {
+                self.dialog = None;
+                self.run_op(OpKind::Delete { paths }, ctx);
+            }
+            Action::Rename => self.tab_mut().begin_rename(),
+            Action::CancelRename => self.tab_mut().rename = None,
+            Action::CommitRename(new_name) => self.commit_rename(new_name, ctx),
+            Action::NewFolder => self.create_item(true, ctx),
+            Action::NewFile => self.create_item(false, ctx),
+            Action::SelectAll => self.tab_mut().select_all(),
+            Action::Properties => self.open_properties(ctx),
+            Action::CopyPath => {
+                let mut paths = self.tab().selected_paths();
+                if paths.is_empty() {
+                    paths.push(self.tab().path.clone());
+                }
+                let text: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                ctx.copy_text(text.join("\n"));
+                self.say("Path copied");
+            }
+            Action::Terminal => {
+                let dir = self.tab().path.clone();
+                if let Err(e) = platform::open_terminal(&dir) {
+                    self.complain(e);
+                }
+            }
+            Action::ToggleHidden => {
+                self.show_hidden = !self.show_hidden;
+                let hidden = self.show_hidden;
+                for tab in &mut self.tabs {
+                    tab.refilter(hidden);
+                }
+                self.say(if hidden { "Showing hidden items" } else { "Hidden items are hidden again" });
+            }
+            Action::EditAddress => {
+                self.address_edit = Some(self.tab().path.to_string_lossy().into_owned());
+                self.address_focus = true;
+            }
+            Action::FocusSearch => self.focus_search = true,
+            Action::FilterChanged => {
+                let tab = &mut self.tabs[self.active];
+                if tab.search.is_some() {
+                    // Editing the query drops back to live filtering of the folder.
+                    let text = std::mem::take(&mut tab.filter);
+                    tab.end_search(ctx, hidden);
+                    tab.filter = text;
+                }
+                tab.refilter(hidden);
+            }
+            Action::DeepSearch => self.tabs[self.active].start_search(ctx, hidden),
+            Action::ClearSearch => {
+                let tab = &mut self.tabs[self.active];
+                tab.filter.clear();
+                if tab.search.is_some() {
+                    tab.end_search(ctx, hidden);
+                } else {
+                    tab.refilter(hidden);
+                }
+            }
+            Action::Sort(key) => self.tabs[self.active].set_sort(key, hidden),
+            Action::CloseDialog => {
+                if let Some(Dialog::Properties(p)) = &self.dialog {
+                    p.job.cancel.store(true, Ordering::Relaxed);
+                }
+                self.dialog = None;
+            }
+            Action::CancelOp(i) => {
+                if let Some(op) = self.ops.get(i) {
+                    op.progress.cancel.store(true, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+
+    fn open_tab(&mut self, path: PathBuf, ctx: &Context) {
+        let id = self.next_tab_id;
+        self.next_tab_id += 1;
+        let tab = Tab::new(id, path, &mut self.cache, ctx);
+        self.tabs.insert(self.active + 1, tab);
+        self.active += 1;
+        self.address_edit = None;
+    }
+
+    fn open_row(&mut self, vi: usize, ctx: &Context) {
+        let hidden = self.show_hidden;
+        let path = self.tab().entry_path(vi);
+        if self.tab().entry(vi).is_dir() {
+            self.tabs[self.active].navigate(path, &mut self.cache, ctx, hidden);
+        } else {
+            self.launch(path);
+        }
+    }
+
+    /// Opens a file with its default application, off the UI thread (shell
+    /// launches can take a noticeable moment).
+    fn launch(&mut self, path: PathBuf) {
+        let notes = self.notes_tx.clone();
+        std::thread::spawn(move || {
+            if let Err(e) = platform::open_path(&path) {
+                let _ = notes.send(e);
+            }
+        });
+    }
+
+    fn run_op(&mut self, kind: OpKind, ctx: &Context) {
+        self.ops.push(ops::start(kind, ctx.clone()));
+    }
+
+    fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
+        if self.clip.is_none() {
+            self.clip = arboard::Clipboard::new().ok();
+        }
+        self.clip.as_mut()
+    }
+
+    fn copy_selection(&mut self, cut: bool) {
+        let paths = self.tab().selected_paths();
+        if paths.is_empty() || self.tab().path.as_os_str().is_empty() {
+            return;
+        }
+        let n = paths.len();
+        // Put real files on the system clipboard so other apps can paste them.
+        self.os_clip_ok = self.clipboard().is_some_and(|c| c.set().file_list(&paths).is_ok());
+        self.local_clip = paths.clone();
+        self.cut = if cut { paths.into_iter().collect() } else { HashSet::new() };
+        let what = if n == 1 { "1 item".to_string() } else { format!("{} items", fsx::fmt_count(n as u64)) };
+        self.say(format!("{what} {}", if cut { "ready to move" } else { "copied" }));
+    }
+
+    fn paste(&mut self, ctx: &Context) {
+        let tab = self.tab();
+        if tab.path.as_os_str().is_empty() || tab.search.is_some() {
+            return;
+        }
+        let dest = tab.path.clone();
+        let os_clip_ok = self.os_clip_ok;
+        let from_system = self.clipboard().map(|c| c.get().file_list());
+        let sources = match from_system {
+            Some(Ok(list)) if !list.is_empty() => list,
+            // The system clipboard now holds something else; nothing to paste.
+            Some(Err(arboard::Error::ContentNotAvailable)) if os_clip_ok => Vec::new(),
+            _ => self.local_clip.clone(),
+        };
+        if sources.is_empty() {
+            return;
+        }
+        let is_move = !self.cut.is_empty() && sources.iter().all(|p| self.cut.contains(p));
+        if is_move {
+            self.cut.clear();
+            self.local_clip.clear();
+            if let Some(c) = self.clipboard() {
+                let _ = c.clear();
+            }
+            self.run_op(OpKind::Move { sources, dest }, ctx);
+        } else {
+            self.run_op(OpKind::Copy { sources, dest }, ctx);
+        }
+    }
+
+    pub fn can_paste(&self) -> bool {
+        !self.local_clip.is_empty() || cfg!(windows)
+    }
+
+    fn commit_rename(&mut self, new_name: String, ctx: &Context) {
+        let hidden = self.show_hidden;
+        let Some(rename) = self.tab_mut().rename.take() else { return };
+        let new_name = new_name.trim();
+        let old_path = self.tab().path.join(&rename.original);
+        let old_name = old_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if new_name.is_empty() || new_name == old_name {
+            return;
+        }
+        let illegal: &[char] = if cfg!(windows) { &['\\', '/', ':', '*', '?', '"', '<', '>', '|'] } else { &['/'] };
+        if new_name.contains(illegal) || new_name == "." || new_name == ".." {
+            self.complain("That name contains characters that are not allowed.");
+            return;
+        }
+        let new_path = old_path.with_file_name(new_name);
+        let case_only = new_name.to_lowercase() == old_name.to_lowercase();
+        if !case_only && std::fs::symlink_metadata(&new_path).is_ok() {
+            self.complain(format!("“{new_name}” already exists here."));
+            return;
+        }
+        match std::fs::rename(&old_path, &new_path) {
+            Ok(()) => {
+                let tab = self.tab_mut();
+                tab.apply_rename(&rename.original, new_name, hidden);
+                if tab.search.is_none() {
+                    tab.refresh(ctx);
+                }
+            }
+            Err(e) => self.complain(format!("Could not rename: {e}")),
+        }
+    }
+
+    fn create_item(&mut self, folder: bool, ctx: &Context) {
+        let tab = self.tab();
+        if tab.path.as_os_str().is_empty() || tab.search.is_some() {
+            self.complain("Open a folder first.");
+            return;
+        }
+        let target = ops::unique_name(&tab.path, if folder { "New folder" } else { "New file.txt" }, false);
+        let result = if folder {
+            std::fs::create_dir(&target)
+        } else {
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&target).map(|_| ())
+        };
+        match result {
+            Ok(()) => {
+                let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+                let tab = self.tab_mut();
+                tab.select_when_loaded(vec![name], true);
+                tab.refresh(ctx);
+            }
+            Err(e) => self.complain(format!("Could not create it: {e}")),
+        }
+    }
+
+    fn open_properties(&mut self, ctx: &Context) {
+        let tab = self.tab();
+        let mut paths = tab.selected_paths();
+        if paths.is_empty() {
+            if tab.path.as_os_str().is_empty() {
+                return;
+            }
+            paths.push(tab.path.clone());
+        }
+        let mut rows: Vec<(&'static str, String)> = Vec::new();
+        let (title, has_dirs);
+        if paths.len() == 1 {
+            let p = &paths[0];
+            let md = std::fs::metadata(p).or_else(|_| std::fs::symlink_metadata(p));
+            let name = platform::display_name(p);
+            title = name.clone();
+            has_dirs = md.as_ref().map(|m| m.is_dir()).unwrap_or(false);
+            rows.push(("Name", name));
+            let kind = if has_dirs {
+                "File folder".to_string()
+            } else {
+                let e = fsx::Entry::new(p.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(), 0, 0, 0);
+                fsx::type_name(&e).into_owned()
+            };
+            rows.push(("Type", kind));
+            if let Some(parent) = p.parent().filter(|x| !x.as_os_str().is_empty()) {
+                rows.push(("Location", parent.to_string_lossy().into_owned()));
+            }
+            if let Ok(md) = &md {
+                rows.push(("Modified", fsx::fmt_time(loader::unix_mtime(md))));
+                if let Ok(created) = md.created() {
+                    if let Ok(d) = created.duration_since(std::time::UNIX_EPOCH) {
+                        rows.push(("Created", fsx::fmt_time(d.as_secs() as i64)));
+                    }
+                }
+                if md.permissions().readonly() {
+                    rows.push(("Attributes", "Read-only".to_string()));
+                }
+            }
+        } else {
+            title = format!("{} items", fsx::fmt_count(paths.len() as u64));
+            has_dirs = true;
+            rows.push(("Location", tab.path.to_string_lossy().into_owned()));
+        }
+        let job = loader::measure(paths, ctx.clone());
+        self.dialog = Some(Dialog::Properties(Props { title, rows, has_dirs, job }));
+    }
+
+    // ------------------------------------------------------------------
+    // Self-test support (`--screenshot`)
+    // ------------------------------------------------------------------
+
+    fn busy(&self) -> bool {
+        self.tab().loading || !self.ops.is_empty() || !self.inject.is_empty() || self.pending_shot.is_some()
+    }
+
+    fn run_hooks(&mut self, ctx: &Context) {
+        if self.hooks.is_empty() {
+            return;
+        }
+        ctx.request_repaint();
+        if self.busy() {
+            return;
+        }
+        let hidden = self.show_hidden;
+        let hook = self.hooks.remove(0);
+        let frame = |events: Vec<Event>, modifiers: egui::Modifiers| Injected { events, modifiers };
+        match hook {
+            Hook::Click { pos, button, modifiers, count } => {
+                self.inject.push_back(frame(vec![Event::PointerMoved(pos)], modifiers));
+                for _ in 0..count {
+                    for pressed in [true, false] {
+                        let ev = Event::PointerButton { pos, button, pressed, modifiers };
+                        self.inject.push_back(frame(vec![ev], modifiers));
+                    }
+                }
+                self.inject.push_back(frame(Vec::new(), Default::default()));
+            }
+            Hook::Drag(from, to) => {
+                let none = egui::Modifiers::NONE;
+                let button = PointerButton::Primary;
+                self.inject.push_back(frame(vec![Event::PointerMoved(from)], none));
+                self.inject.push_back(frame(vec![Event::PointerButton { pos: from, button, pressed: true, modifiers: none }], none));
+                for k in 1..=4 {
+                    self.inject.push_back(frame(vec![Event::PointerMoved(from + (to - from) * (k as f32 / 4.0))], none));
+                }
+                self.inject.push_back(frame(vec![Event::PointerButton { pos: to, button, pressed: false, modifiers: none }], none));
+                self.inject.push_back(frame(Vec::new(), none));
+            }
+            Hook::Key(modifiers, key) => {
+                // Mirror what the windowing layer does with the clipboard keys.
+                let events = |pressed: bool| -> Vec<Event> {
+                    let plain = Event::Key { key, physical_key: None, pressed, repeat: false, modifiers };
+                    match key {
+                        Key::C if modifiers.command => if pressed { vec![Event::Copy] } else { vec![plain] },
+                        Key::X if modifiers.command => if pressed { vec![Event::Cut] } else { vec![plain] },
+                        Key::V if modifiers.command => if pressed { Vec::new() } else { vec![plain] },
+                        _ => vec![plain],
+                    }
+                };
+                self.inject.push_back(frame(events(true), modifiers));
+                self.inject.push_back(frame(events(false), modifiers));
+                self.inject.push_back(frame(Vec::new(), Default::default()));
+            }
+            Hook::Type(text) => {
+                self.inject.push_back(frame(vec![Event::Text(text)], Default::default()));
+                self.inject.push_back(frame(Vec::new(), Default::default()));
+            }
+            Hook::Wait(frames) => {
+                for _ in 0..frames {
+                    self.inject.push_back(frame(Vec::new(), Default::default()));
+                }
+            }
+            Hook::Shot(path) => {
+                self.pending_shot = Some(path);
+                ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
+            }
+            Hook::Select(n) => {
+                let tab = self.tab_mut();
+                if !tab.view.is_empty() {
+                    tab.select_span(0, n.saturating_sub(1), false);
+                    tab.focus = Some(n.saturating_sub(1).min(tab.view.len() - 1));
+                }
+            }
+            Hook::Filter(text) => {
+                let tab = self.tab_mut();
+                tab.filter = text;
+                tab.refilter(hidden);
+            }
+            Hook::Deep => self.apply(Action::DeepSearch, ctx),
+            Hook::Props => self.apply(Action::Properties, ctx),
+            Hook::Rename => self.apply(Action::Rename, ctx),
+            Hook::Hidden => self.apply(Action::ToggleHidden, ctx),
+        }
+    }
+
+    fn screenshot_tick(&mut self, ctx: &Context) {
+        let image = ctx.input(|i| {
+            i.events.iter().find_map(|e| match e {
+                Event::Screenshot { image, .. } => Some(image.clone()),
+                _ => None,
+            })
+        });
+        // A screenshot requested by a scripted step.
+        if self.pending_shot.is_some() {
+            ctx.request_repaint();
+            if let (Some(image), Some(path)) = (&image, self.pending_shot.clone()) {
+                self.pending_shot = None;
+                if let Err(e) = save_png(&path, image) {
+                    eprintln!("screenshot failed: {e}");
+                }
+            }
+            return;
+        }
+        // The final screenshot: taken once everything has settled, then exit.
+        let idle = self.hooks.is_empty() && !self.busy();
+        let Some(shot) = &mut self.shot else { return };
+        ctx.request_repaint();
+        shot.settle = if idle { shot.settle + 1 } else { 0 };
+        if shot.settle >= 40 && !shot.requested {
+            shot.requested = true;
+            ctx.send_viewport_cmd(ViewportCommand::Screenshot(egui::UserData::default()));
+        }
+        if let (Some(image), true) = (image, shot.requested) {
+            if let Err(e) = save_png(&shot.path, &image) {
+                eprintln!("screenshot failed: {e}");
+            }
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
+}
+
+fn save_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), Box<dyn std::error::Error>> {
+    let file = std::io::BufWriter::new(std::fs::File::create(path)?);
+    let mut encoder = png::Encoder::new(file, image.size[0] as u32, image.size[1] as u32);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(image.as_raw())?;
+    Ok(())
+}
+
+/// Owns the file-system watcher on its own thread, so that pointing it at a
+/// slow (network / WSL) folder can never stall a frame.
+fn spawn_watcher(dirty: Arc<AtomicBool>, ctx: Context) -> Sender<Option<PathBuf>> {
+    use notify::{EventKind, RecursiveMode, Watcher};
+    let (tx, rx) = channel::<Option<PathBuf>>();
+    std::thread::Builder::new()
+        .name("watcher".into())
+        .spawn(move || {
+            let handler = move |res: notify::Result<notify::Event>| {
+                if let Ok(ev) = res {
+                    if !matches!(ev.kind, EventKind::Access(_)) {
+                        dirty.store(true, Ordering::Relaxed);
+                        ctx.request_repaint();
+                    }
+                }
+            };
+            let Ok(mut watcher) = notify::recommended_watcher(handler) else { return };
+            let mut current: Option<PathBuf> = None;
+            while let Ok(mut want) = rx.recv() {
+                while let Ok(newer) = rx.try_recv() {
+                    want = newer;
+                }
+                if let Some(old) = current.take() {
+                    let _ = watcher.unwatch(&old);
+                }
+                if let Some(path) = want {
+                    if watcher.watch(&path, RecursiveMode::NonRecursive).is_ok() {
+                        current = Some(path);
+                    }
+                }
+            }
+        })
+        .ok();
+    tx
+}
+
+impl eframe::App for App {
+    fn raw_input_hook(&mut self, _ctx: &Context, raw: &mut egui::RawInput) {
+        // During a scripted self-test the real mouse must not interfere.
+        if self.shot.is_some() || !self.hooks.is_empty() {
+            raw.events.retain(|e| {
+                !matches!(
+                    e,
+                    Event::PointerMoved(_) | Event::PointerButton { .. } | Event::PointerGone | Event::MouseMoved(_)
+                )
+            });
+        }
+        if let Some(injected) = self.inject.pop_front() {
+            raw.modifiers = injected.modifiers;
+            raw.events.extend(injected.events);
+        }
+    }
+
+    fn update(&mut self, ctx: &Context, _frame: &mut eframe::Frame) {
+        let mut actions: Vec<Action> = Vec::new();
+        self.poll(ctx);
+        self.run_hooks(ctx);
+        self.keyboard(ctx, &mut actions);
+
+        let pal = Pal::of(ctx);
+        view::draw(self, ctx, &pal, &mut actions);
+
+        for action in actions {
+            self.apply(action, ctx);
+        }
+
+        // Keyboard focus only ever belongs to our text fields; everything
+        // else is driven by the shortcuts above.
+        if let Some(id) = ctx.memory(|m| m.focused()) {
+            if id != address_id() && id != search_id() && id != rename_id() {
+                ctx.memory_mut(|m| m.surrender_focus(id));
+            }
+        }
+
+        let title = format!("{} - Blitz", self.tab().title());
+        if title != self.last_title {
+            ctx.send_viewport_cmd(ViewportCommand::Title(title.clone()));
+            self.last_title = title;
+        }
+        self.screenshot_tick(ctx);
+    }
+}

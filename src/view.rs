@@ -1,0 +1,1028 @@
+//! Everything that draws. The file list is fully virtualised and painted by
+//! hand: one interactive rectangle for the whole list, and only the rows that
+//! are on screen get laid out, so a folder with a million files costs the
+//! same per frame as one with ten.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use eframe::egui::text::{CCursor, CCursorRange, LayoutJob, TextWrapping};
+use eframe::egui::{
+    self, Align, Align2, Button, CentralPanel, Color32, Context, CornerRadius, CursorIcon, FontId, Frame, Galley, Key,
+    Margin, Modal, Painter, PointerButton, Pos2, Rect, ScrollArea, Sense, SidePanel, Stroke, StrokeKind,
+    TextEdit, TextStyle, Theme, TopBottomPanel, Ui, Vec2, pos2, vec2,
+};
+
+use crate::app::{Action, App, Band, Dialog, Pal, address_id, rename_id, search_id, text_focused};
+use crate::fsx::{self, SortKey};
+use crate::icons::{self, Glyph};
+use crate::platform::{self, Place};
+use crate::tab::Tab;
+
+pub const ROW_H: f32 = 26.0;
+const HEADER_H: f32 = 28.0;
+/// Space kept free on the right of the columns for the scroll bar.
+const SCROLL_W: f32 = 14.0;
+
+pub fn setup_style(ctx: &Context) {
+    for theme in [Theme::Dark, Theme::Light] {
+        let pal = Pal::new(theme == Theme::Dark);
+        ctx.style_mut_of(theme, |s| {
+            s.text_styles.insert(TextStyle::Body, FontId::proportional(13.5));
+            s.text_styles.insert(TextStyle::Button, FontId::proportional(13.5));
+            s.text_styles.insert(TextStyle::Small, FontId::proportional(11.5));
+            s.text_styles.insert(TextStyle::Heading, FontId::proportional(17.0));
+            s.spacing.item_spacing = vec2(6.0, 4.0);
+            s.spacing.button_padding = vec2(9.0, 4.0);
+            s.spacing.menu_margin = Margin::same(6);
+            s.spacing.scroll = egui::style::ScrollStyle::solid();
+            s.spacing.scroll.bar_width = 8.0;
+            s.spacing.scroll.bar_inner_margin = 3.0;
+            s.spacing.scroll.bar_outer_margin = 2.0;
+            s.interaction.selectable_labels = false;
+            s.animation_time = 0.06;
+
+            let v = &mut s.visuals;
+            v.panel_fill = pal.panel;
+            v.window_fill = pal.panel;
+            v.extreme_bg_color = pal.field;
+            v.window_stroke = Stroke::new(1.0, pal.border);
+            v.window_corner_radius = CornerRadius::same(10);
+            v.menu_corner_radius = CornerRadius::same(8);
+            v.selection.bg_fill = pal.accent.gamma_multiply(if pal.dark { 0.45 } else { 0.30 });
+            v.selection.stroke = Stroke::new(1.0, pal.accent);
+            v.hyperlink_color = pal.accent;
+            v.widgets.noninteractive.bg_stroke = Stroke::new(1.0, pal.border);
+            v.widgets.noninteractive.fg_stroke = Stroke::new(1.0, pal.text);
+            v.widgets.inactive.fg_stroke = Stroke::new(1.0, pal.text);
+            v.widgets.inactive.weak_bg_fill = pal.hover;
+            v.widgets.inactive.bg_fill = pal.hover;
+            v.widgets.hovered.weak_bg_fill = pal.sel;
+            v.widgets.hovered.bg_stroke = Stroke::NONE;
+            v.widgets.active.weak_bg_fill = pal.sel;
+            for w in [
+                &mut v.widgets.noninteractive,
+                &mut v.widgets.inactive,
+                &mut v.widgets.hovered,
+                &mut v.widgets.active,
+                &mut v.widgets.open,
+            ] {
+                w.corner_radius = CornerRadius::same(6);
+            }
+        });
+    }
+}
+
+/// Lays out one line of text, cut off with an ellipsis at `max_w`.
+fn elided(p: &Painter, text: &str, font: FontId, color: Color32, max_w: f32) -> Arc<Galley> {
+    let mut job = LayoutJob::simple_singleline(text.to_owned(), font, color);
+    job.wrap = TextWrapping::truncate_at_width(max_w.max(0.0));
+    p.layout_job(job)
+}
+
+/// Paints one line of elided text vertically centred in `rect`. Returns its width.
+fn text_in(p: &Painter, rect: Rect, text: &str, font: FontId, color: Color32, right_aligned: bool) -> f32 {
+    let galley = elided(p, text, font, color, rect.width());
+    let size = galley.size();
+    let x = if right_aligned { rect.right() - size.x } else { rect.left() };
+    p.galley(pos2(x, (rect.center().y - size.y / 2.0).round()), galley, color);
+    size.x
+}
+
+/// Places a text field at an exact rectangle without disturbing the layout
+/// of the surrounding widgets.
+fn put_edit(ui: &mut Ui, rect: Rect, edit: TextEdit<'_>) -> egui::Response {
+    let mut child = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+    child.put(rect, edit)
+}
+
+/// A right-aligned row of dialog buttons.
+fn button_row(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
+    ui.add_space(8.0);
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(Align::Center), add);
+}
+
+fn icon_button(ui: &mut Ui, pal: &Pal, glyph: Glyph, enabled: bool, tip: &str) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(vec2(30.0, 28.0), if enabled { Sense::click() } else { Sense::hover() });
+    if enabled && resp.hovered() {
+        ui.painter().rect_filled(rect, 6.0, if resp.is_pointer_button_down_on() { pal.sel } else { pal.hover });
+    }
+    icons::glyph(ui.painter(), glyph, icons::centered(rect, 16.0), if enabled { pal.text } else { pal.faint });
+    resp.on_hover_text(tip).clicked()
+}
+
+pub fn draw(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
+    let plain = |fill: Color32| Frame::new().fill(fill);
+
+    TopBottomPanel::top("tabs")
+        .exact_height(36.0)
+        .frame(plain(pal.chrome))
+        .show_separator_line(false)
+        .show(ctx, |ui| tab_bar(app, ui, pal, actions));
+
+    TopBottomPanel::top("toolbar")
+        .exact_height(42.0)
+        .frame(plain(pal.panel))
+        .show_separator_line(false)
+        .show(ctx, |ui| {
+            toolbar(app, ui, pal, actions);
+            let r = ui.max_rect();
+            ui.painter().hline(r.x_range(), r.bottom() - 0.5, Stroke::new(1.0, pal.border));
+        });
+
+    TopBottomPanel::bottom("status")
+        .exact_height(26.0)
+        .frame(plain(pal.panel))
+        .show_separator_line(false)
+        .show(ctx, |ui| {
+            let r = ui.max_rect();
+            ui.painter().hline(r.x_range(), r.top() + 0.5, Stroke::new(1.0, pal.border));
+            status_bar(app, ui, pal, actions);
+        });
+
+    SidePanel::left("sidebar")
+        .resizable(true)
+        .default_width(196.0)
+        .width_range(150.0..=360.0)
+        .frame(plain(pal.panel))
+        .show_separator_line(false)
+        .show(ctx, |ui| {
+            let r = ui.max_rect();
+            ui.painter().vline(r.right() - 0.5, r.y_range(), Stroke::new(1.0, pal.border));
+            sidebar(app, ui, pal, actions);
+        });
+
+    CentralPanel::default().frame(plain(pal.bg)).show(ctx, |ui| file_list(app, ui, pal, actions));
+
+    dialogs(app, ctx, pal, actions);
+}
+
+// ---------------------------------------------------------------------------
+// Tab strip
+// ---------------------------------------------------------------------------
+
+fn tab_bar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
+    let rect = ui.max_rect();
+    let p = ui.painter().clone();
+    let n = app.tabs.len();
+    let plus_w = 34.0;
+    let tab_w = ((rect.width() - plus_w - 16.0) / n as f32).clamp(64.0, 210.0);
+    let mut x = rect.left() + 8.0;
+
+    for (i, tab) in app.tabs.iter().enumerate() {
+        let r = Rect::from_min_max(pos2(x, rect.top() + 6.0), pos2(x + tab_w - 2.0, rect.bottom()));
+        let id = ui.id().with(("tab", tab.id));
+        let resp = ui.interact(r, id, Sense::click());
+        let close_r = Rect::from_center_size(pos2(r.right() - 15.0, r.center().y), vec2(18.0, 18.0));
+        let close = ui.interact(close_r, id.with("close"), Sense::click());
+        let active = i == app.active;
+        let hot = resp.hovered() || close.hovered();
+
+        if active {
+            p.rect_filled(r, CornerRadius { nw: 8, ne: 8, sw: 0, se: 0 }, pal.panel);
+        } else if hot {
+            p.rect_filled(r.shrink2(vec2(0.0, 2.0)), 6.0, pal.hover);
+        }
+        icons::folder_icon(&p, icons::centered(Rect::from_min_size(pos2(r.left() + 8.0, r.top()), vec2(18.0, r.height())), 14.0));
+        let show_close = n > 1 && (active || hot);
+        let text_r = Rect::from_min_max(pos2(r.left() + 30.0, r.top()), pos2(r.right() - if show_close { 28.0 } else { 8.0 }, r.bottom()));
+        let color = if active { pal.text } else { pal.dim };
+        let mut label = tab.title();
+        if tab.search.is_some() {
+            label = format!("Search in {label}");
+        }
+        text_in(&p, text_r, &label, FontId::proportional(13.0), color, false);
+        if show_close {
+            if close.hovered() {
+                p.rect_filled(close_r, 5.0, if active { pal.hover } else { pal.sel });
+            }
+            icons::glyph(&p, Glyph::Close, icons::centered(close_r, 12.0), pal.dim);
+        }
+
+        if (close.clicked() && n > 1) || resp.middle_clicked() {
+            actions.push(Action::CloseTab(i));
+        } else if resp.clicked() {
+            actions.push(Action::SwitchTab(i));
+        }
+        resp.on_hover_text(tab.path.to_string_lossy());
+        x += tab_w;
+    }
+
+    let plus_r = Rect::from_center_size(pos2(x + 16.0, rect.center().y + 3.0), vec2(26.0, 24.0));
+    let plus = ui.interact(plus_r, ui.id().with("new-tab"), Sense::click());
+    if plus.hovered() {
+        p.rect_filled(plus_r, 6.0, pal.hover);
+    }
+    icons::glyph(&p, Glyph::Plus, icons::centered(plus_r, 14.0), pal.dim);
+    if plus.on_hover_text("New tab (Ctrl+T)").clicked() {
+        actions.push(Action::NewTab);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Toolbar: navigation, address bar, search
+// ---------------------------------------------------------------------------
+
+fn toolbar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
+    ui.horizontal_centered(|ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        ui.add_space(8.0);
+        let (back, forward, up) = {
+            let t = app.tab();
+            (t.can_back(), t.can_forward(), t.can_up())
+        };
+        if icon_button(ui, pal, Glyph::Back, back, "Back (Alt+Left)") {
+            actions.push(Action::Back);
+        }
+        if icon_button(ui, pal, Glyph::Forward, forward, "Forward (Alt+Right)") {
+            actions.push(Action::Forward);
+        }
+        if icon_button(ui, pal, Glyph::Up, up, "Up one level (Alt+Up)") {
+            actions.push(Action::Up);
+        }
+        if icon_button(ui, pal, Glyph::Refresh, true, "Refresh (F5)") {
+            actions.push(Action::Refresh);
+        }
+        ui.add_space(6.0);
+
+        let hidden_w = 34.0;
+        let search_w = (ui.available_width() * 0.28).clamp(150.0, 280.0);
+        let addr_w = (ui.available_width() - search_w - hidden_w - 22.0).max(80.0);
+        address_bar(app, ui, pal, addr_w, actions);
+        ui.add_space(8.0);
+        search_box(app, ui, pal, search_w, actions);
+        ui.add_space(4.0);
+
+        // Hidden-files toggle.
+        let (r, resp) = ui.allocate_exact_size(vec2(30.0, 28.0), Sense::click());
+        if app.show_hidden {
+            ui.painter().rect_filled(r, 6.0, pal.sel);
+        } else if resp.hovered() {
+            ui.painter().rect_filled(r, 6.0, pal.hover);
+        }
+        icons::glyph(ui.painter(), Glyph::Eye, icons::centered(r, 16.0), if app.show_hidden { pal.accent } else { pal.dim });
+        if resp.on_hover_text("Show hidden items (Ctrl+H)").clicked() {
+            actions.push(Action::ToggleHidden);
+        }
+    });
+}
+
+/// Breadcrumb trail for `path`: label and the folder each crumb leads to.
+fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
+    let mut out = Vec::new();
+    if cfg!(windows) || path.as_os_str().is_empty() {
+        out.push((platform::ROOT_LABEL.to_string(), PathBuf::new()));
+    }
+    let mut chain: Vec<&Path> = path.ancestors().filter(|a| !a.as_os_str().is_empty()).collect();
+    chain.reverse();
+    for a in chain {
+        out.push((platform::display_name(a), a.to_path_buf()));
+    }
+    out
+}
+
+fn address_bar(app: &mut App, ui: &mut Ui, pal: &Pal, width: f32, actions: &mut Vec<Action>) {
+    let (rect, bg) = ui.allocate_exact_size(vec2(width, 28.0), Sense::click());
+    let editing = app.address_edit.is_some();
+    let p = ui.painter().clone();
+    p.rect_filled(rect, 6.0, pal.field);
+    p.rect_stroke(rect, 6.0, Stroke::new(1.0, if editing { pal.accent } else { pal.border }), StrokeKind::Inside);
+
+    if let Some(text) = &mut app.address_edit {
+        let inner = rect.shrink2(vec2(9.0, 2.0));
+        let edit = TextEdit::singleline(text)
+            .id(address_id())
+            .frame(false)
+            .vertical_align(Align::Center)
+            .desired_width(inner.width());
+        let resp = put_edit(ui, inner, edit);
+        let mut close = false;
+        if app.address_focus {
+            app.address_focus = false;
+            resp.request_focus();
+            let mut state = TextEdit::load_state(ui.ctx(), address_id()).unwrap_or_default();
+            let end = text.chars().count();
+            state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(end))));
+            TextEdit::store_state(ui.ctx(), address_id(), state);
+        } else if resp.lost_focus() {
+            if ui.input(|i| i.key_pressed(Key::Enter)) {
+                actions.push(Action::NavigateTyped(text.clone()));
+            }
+            close = true;
+        }
+        if close {
+            app.address_edit = None;
+        }
+        return;
+    }
+
+    // Breadcrumbs. If the trail is too long, the leading crumbs collapse.
+    let font = FontId::proportional(13.5);
+    let trail = crumbs(&app.tab().path);
+    let galleys: Vec<Arc<Galley>> =
+        trail.iter().map(|(label, _)| p.layout_no_wrap(label.clone(), font.clone(), pal.text)).collect();
+    let pad = 7.0;
+    let sep = 14.0;
+    let widths: Vec<f32> = galleys.iter().map(|g| g.size().x + pad * 2.0).collect();
+    let avail = rect.width() - 16.0;
+    let mut start = 0;
+    let total = |from: usize| widths[from..].iter().sum::<f32>() + sep * (widths.len() - from) as f32;
+    while start + 1 < widths.len() && total(start) + if start > 0 { 22.0 } else { 0.0 } > avail {
+        start += 1;
+    }
+
+    let mut x = rect.left() + 5.0;
+    if start > 0 {
+        p.text(pos2(x + 9.0, rect.center().y), Align2::CENTER_CENTER, "…", font.clone(), pal.dim);
+        x += 22.0;
+    }
+    let last = trail.len() - 1;
+    for i in start..trail.len() {
+        let w = widths[i].min(rect.right() - 8.0 - x).max(0.0);
+        let r = Rect::from_min_size(pos2(x, rect.top() + 3.0), vec2(w, rect.height() - 6.0));
+        let resp = ui.interact(r, ui.id().with(("crumb", i)), Sense::click());
+        if resp.hovered() {
+            p.rect_filled(r, 5.0, pal.hover);
+        }
+        let color = if i == last { pal.text } else { pal.dim };
+        text_in(&p.with_clip_rect(r), r.shrink2(vec2(pad, 0.0)), &trail[i].0, font.clone(), color, false);
+        if resp.clicked() {
+            actions.push(Action::Navigate(trail[i].1.clone()));
+        }
+        x += w;
+        if i != last {
+            icons::glyph(&p, Glyph::Chevron, icons::centered(Rect::from_min_size(pos2(x, rect.top()), vec2(sep, rect.height())), 12.0), pal.faint);
+            x += sep;
+        }
+    }
+    if bg.on_hover_cursor(CursorIcon::Text).clicked() {
+        actions.push(Action::EditAddress);
+    }
+}
+
+fn search_box(app: &mut App, ui: &mut Ui, pal: &Pal, width: f32, actions: &mut Vec<Action>) {
+    let (rect, _) = ui.allocate_exact_size(vec2(width, 28.0), Sense::hover());
+    let p = ui.painter().clone();
+    let focused = ui.memory(|m| m.has_focus(search_id()));
+    let take_focus = std::mem::take(&mut app.focus_search);
+    let tab = &mut app.tabs[app.active];
+    let lit = focused || tab.search.is_some();
+    p.rect_filled(rect, 6.0, pal.field);
+    p.rect_stroke(rect, 6.0, Stroke::new(1.0, if lit { pal.accent } else { pal.border }), StrokeKind::Inside);
+    let icon_r = Rect::from_min_size(rect.min, vec2(30.0, rect.height()));
+    icons::glyph(&p, Glyph::Search, icons::centered(icon_r, 14.0), if lit { pal.accent } else { pal.dim });
+
+    let has_text = !tab.filter.is_empty();
+    let inner = Rect::from_min_max(
+        pos2(rect.left() + 29.0, rect.top() + 2.0),
+        pos2(rect.right() - if has_text { 26.0 } else { 8.0 }, rect.bottom() - 2.0),
+    );
+    let hint = if tab.path.as_os_str().is_empty() { "Filter".to_string() } else { format!("Search {}", tab.title()) };
+    let edit = TextEdit::singleline(&mut tab.filter)
+        .id(search_id())
+        .frame(false)
+        .hint_text(hint)
+        .vertical_align(Align::Center)
+        .desired_width(inner.width());
+    let resp = put_edit(ui, inner, edit);
+    if take_focus {
+        resp.request_focus();
+    }
+    if resp.changed() {
+        actions.push(Action::FilterChanged);
+    }
+    if resp.lost_focus() {
+        let (enter, escape) = ui.input(|i| (i.key_pressed(Key::Enter), i.key_pressed(Key::Escape)));
+        if enter {
+            actions.push(Action::DeepSearch);
+        } else if escape {
+            actions.push(Action::ClearSearch);
+        }
+    }
+    if has_text {
+        let x_r = Rect::from_center_size(pos2(rect.right() - 14.0, rect.center().y), vec2(18.0, 18.0));
+        let x = ui.interact(x_r, ui.id().with("search-clear"), Sense::click());
+        if x.hovered() {
+            p.rect_filled(x_r, 5.0, pal.hover);
+        }
+        icons::glyph(&p, Glyph::Close, icons::centered(x_r, 11.0), pal.dim);
+        if x.clicked() {
+            actions.push(Action::ClearSearch);
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Sidebar
+// ---------------------------------------------------------------------------
+
+fn sidebar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
+    let current = app.tab().path.clone();
+    let in_search = app.tab().search.is_some();
+    ScrollArea::vertical().id_salt("sidebar-scroll").auto_shrink([false, false]).show(ui, |ui| {
+        ui.spacing_mut().item_spacing.y = 1.0;
+        ui.add_space(8.0);
+        let mut section = |ui: &mut Ui, title: Option<&str>, places: &[Place]| {
+            if places.is_empty() {
+                return;
+            }
+            if let Some(title) = title {
+                ui.add_space(10.0);
+                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                ui.painter().text(
+                    pos2(r.left() + 16.0, r.center().y),
+                    Align2::LEFT_CENTER,
+                    title.to_uppercase(),
+                    FontId::proportional(10.5),
+                    pal.faint.lerp_to_gamma(pal.dim, 0.5),
+                );
+            }
+            for place in places {
+                let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                let r = Rect::from_min_max(pos2(r.left() + 6.0, r.top()), pos2(r.right() - 7.0, r.bottom()));
+                let here = !in_search && place.path == current;
+                let p = ui.painter();
+                if here {
+                    p.rect_filled(r, 6.0, pal.sel);
+                } else if resp.hovered() {
+                    p.rect_filled(r, 6.0, pal.hover);
+                }
+                let icon_r = Rect::from_min_size(pos2(r.left() + 8.0, r.top()), vec2(18.0, r.height()));
+                icons::place(p, place.icon, icons::centered(icon_r, 16.0), if here { pal.text } else { pal.dim }, pal.accent);
+                let text_r = Rect::from_min_max(pos2(r.left() + 34.0, r.top()), pos2(r.right() - 6.0, r.bottom()));
+                text_in(p, text_r, &place.label, FontId::proportional(13.5), pal.text, false);
+                if resp.clicked() {
+                    actions.push(Action::Navigate(place.path.clone()));
+                } else if resp.middle_clicked() {
+                    actions.push(Action::NewTabAt(place.path.clone()));
+                }
+                if !place.path.as_os_str().is_empty() {
+                    resp.on_hover_text(place.path.to_string_lossy());
+                }
+            }
+        };
+        section(ui, None, &app.side.places);
+        section(ui, Some(if cfg!(windows) { "Drives" } else { "Devices" }), &app.side.drives);
+        section(ui, Some(app.side.extra_title), &app.side.extra);
+        ui.add_space(8.0);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// Status bar
+// ---------------------------------------------------------------------------
+
+fn status_bar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
+    let rect = ui.max_rect();
+    let p = ui.painter().clone();
+    let font = FontId::proportional(12.0);
+    let tab = app.tab();
+    let shown = tab.view.len() as u64;
+
+    let mut left = if let Some(q) = &tab.search {
+        let mut s = format!("{} result{} for “{q}”", fsx::fmt_count(shown), if shown == 1 { "" } else { "s" });
+        if tab.loading {
+            s.push_str("  ·  searching…");
+        } else if tab.truncated {
+            s.push_str("  ·  stopped at the result limit");
+        }
+        s
+    } else if !tab.filter.is_empty() {
+        format!("{} of {} items  ·  press Enter to search subfolders", fsx::fmt_count(shown), fsx::fmt_count(tab.entries.len() as u64))
+    } else {
+        let mut s = format!("{} item{}", fsx::fmt_count(shown), if shown == 1 { "" } else { "s" });
+        let hidden = tab.entries.len() as u64 - shown.min(tab.entries.len() as u64);
+        if hidden > 0 && !tab.loading {
+            s.push_str(&format!("  ({} hidden)", fsx::fmt_count(hidden)));
+        }
+        s
+    };
+    if tab.sel_count > 0 {
+        left.push_str(&format!("  ·  {} selected", fsx::fmt_count(tab.sel_count as u64)));
+        if tab.sel_size > 0 {
+            left.push_str(&format!("  ·  {}", fsx::fmt_size(tab.sel_size)));
+        }
+    }
+
+    // Right side: a running operation, else a message, else how fast the folder loaded.
+    let mut right_edge = rect.right() - 12.0;
+    if let Some(op) = app.ops.first() {
+        let cancel_r = Rect::from_min_max(pos2(right_edge - 56.0, rect.top() + 3.0), pos2(right_edge, rect.bottom() - 3.0));
+        let cancel = ui.interact(cancel_r, ui.id().with("op-cancel"), Sense::click());
+        p.rect_filled(cancel_r, 5.0, if cancel.hovered() { pal.sel } else { pal.hover });
+        p.text(cancel_r.center(), Align2::CENTER_CENTER, "Cancel", font.clone(), pal.text);
+        if cancel.clicked() {
+            actions.push(Action::CancelOp(0));
+        }
+        right_edge = cancel_r.left() - 10.0;
+
+        let done = op.progress.done_bytes.load(Ordering::Relaxed);
+        let total = op.progress.total_bytes.load(Ordering::Relaxed);
+        let items = op.progress.done_items.load(Ordering::Relaxed);
+        let mut label = format!("{}…", op.title);
+        if total > 0 {
+            let frac = (done as f32 / total as f32).clamp(0.0, 1.0);
+            let bar = Rect::from_min_max(pos2(right_edge - 120.0, rect.center().y - 3.0), pos2(right_edge, rect.center().y + 3.0));
+            p.rect_filled(bar, 3.0, pal.hover);
+            p.rect_filled(Rect::from_min_max(bar.min, pos2(bar.left() + bar.width() * frac, bar.bottom())), 3.0, pal.accent);
+            right_edge = bar.left() - 10.0;
+            label = format!("{}  {} of {}", label, fsx::fmt_size(done), fsx::fmt_size(total));
+        } else if items > 0 {
+            label = format!("{label}  {} done", fsx::fmt_count(items));
+        }
+        if app.ops.len() > 1 {
+            label = format!("{label}  (+{} queued)", app.ops.len() - 1);
+        }
+        let r = Rect::from_min_max(pos2(rect.center().x, rect.top()), pos2(right_edge, rect.bottom()));
+        right_edge -= text_in(&p, r, &label, font.clone(), pal.text, true) + 16.0;
+    } else if let Some(t) = &app.toast {
+        let r = Rect::from_min_max(pos2(rect.center().x, rect.top()), pos2(right_edge, rect.bottom()));
+        right_edge -= text_in(&p, r, &t.text, font.clone(), if t.error { pal.error } else { pal.text }, true) + 16.0;
+    } else if let (Some(d), false) = (tab.load_time, tab.loading) {
+        let label = format!("{} in {}", if tab.search.is_some() { "searched" } else { "listed" }, fsx::fmt_duration(d));
+        let r = Rect::from_min_max(pos2(rect.center().x, rect.top()), pos2(right_edge, rect.bottom()));
+        right_edge -= text_in(&p, r, &label, font.clone(), pal.faint.lerp_to_gamma(pal.dim, 0.6), true) + 16.0;
+    }
+
+    let r = Rect::from_min_max(pos2(rect.left() + 14.0, rect.top()), pos2(right_edge.max(rect.left() + 14.0), rect.bottom()));
+    text_in(&p, r, &left, font, pal.dim, false);
+}
+
+// ---------------------------------------------------------------------------
+// File list
+// ---------------------------------------------------------------------------
+
+/// Horizontal layout of the details columns. Narrow windows drop columns
+/// from the left (date first) so the name always keeps a usable width.
+struct Cols {
+    left: f32,
+    name_r: f32,
+    date: Option<(f32, f32)>,
+    kind: Option<(f32, f32)>,
+    size: Option<(f32, f32)>,
+}
+
+impl Cols {
+    fn new(header: Rect, w: &[f32; 3]) -> Self {
+        let left = header.left();
+        let right = header.right() - SCROLL_W;
+        let room = right - left - 200.0;
+        let size = (room >= w[2]).then(|| (right - w[2], right));
+        let kind = (room >= w[2] + w[1]).then(|| (right - w[2] - w[1], right - w[2]));
+        let date = (room >= w[2] + w[1] + w[0]).then(|| (right - w[2] - w[1] - w[0], right - w[2] - w[1]));
+        let name_r = date.or(kind).or(size).map_or(right, |c| c.0);
+        Cols { left, name_r, date, kind, size }
+    }
+}
+
+fn header(ui: &mut Ui, pal: &Pal, rect: Rect, cols: &Cols, tab: &Tab, col_w: &mut [f32; 3], actions: &mut Vec<Action>) {
+    let p = ui.painter().clone();
+    p.hline(rect.x_range(), rect.bottom() - 0.5, Stroke::new(1.0, pal.border));
+    let font = FontId::proportional(12.0);
+    let cells = [
+        (SortKey::Name, "Name", Some((cols.left, cols.name_r)), false),
+        (SortKey::Modified, "Date modified", cols.date, false),
+        (SortKey::Type, "Type", cols.kind, false),
+        (SortKey::Size, "Size", cols.size, true),
+    ];
+    for (i, (key, label, span, right_aligned)) in cells.into_iter().enumerate() {
+        let Some((l, r)) = span else { continue };
+        let cell = Rect::from_min_max(pos2(l, rect.top()), pos2(r, rect.bottom() - 1.0));
+        let resp = ui.interact(cell, ui.id().with(("header", i)), Sense::click());
+        if resp.hovered() {
+            p.rect_filled(cell.shrink2(vec2(2.0, 3.0)), 5.0, pal.hover);
+        }
+        let sorted = tab.sort == key;
+        let color = if sorted { pal.text } else { pal.dim };
+        let pad_l = if i == 0 { 38.0 } else { 10.0 };
+        let text_r = Rect::from_min_max(pos2(l + pad_l, cell.top()), pos2(r - if right_aligned { 12.0 } else { 22.0 }, cell.bottom()));
+        let w = text_in(&p, text_r, label, font.clone(), color, right_aligned);
+        if sorted {
+            let ax = if right_aligned { text_r.right() - w - 16.0 } else { text_r.left() + w + 3.0 };
+            let arrow = Rect::from_min_size(pos2(ax, cell.center().y - 6.0), vec2(12.0, 12.0));
+            icons::glyph(&p, if tab.asc { Glyph::SortUp } else { Glyph::SortDown }, arrow, pal.dim);
+        }
+        if resp.clicked() {
+            actions.push(Action::Sort(key));
+        }
+        // Drag the left edge of a fixed column to resize it.
+        if i > 0 {
+            p.vline(l, (rect.top() + 7.0)..=(rect.bottom() - 7.0), Stroke::new(1.0, pal.border));
+            let grip = Rect::from_min_max(pos2(l - 4.0, rect.top()), pos2(l + 4.0, rect.bottom()));
+            let drag = ui.interact(grip, ui.id().with(("grip", i)), Sense::drag()).on_hover_cursor(CursorIcon::ResizeHorizontal);
+            if drag.dragged() {
+                ui.ctx().set_cursor_icon(CursorIcon::ResizeHorizontal);
+                let dx = drag.drag_delta().x;
+                let k = i - 1;
+                let before = col_w[k];
+                col_w[k] = (col_w[k] - dx).clamp(60.0, 420.0);
+                if k > 0 {
+                    // Keep the columns to the right where they are.
+                    let applied = before - col_w[k];
+                    col_w[k - 1] = (col_w[k - 1] + applied).clamp(60.0, 420.0);
+                }
+            }
+        }
+    }
+}
+
+fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
+    let ctx = ui.ctx().clone();
+    ui.spacing_mut().item_spacing = Vec2::ZERO;
+    let typing = text_focused(&ctx);
+    let can_paste = app.can_paste();
+    let show_hidden = app.show_hidden;
+
+    let (header_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
+    let cols = Cols::new(header_rect, &app.col_w);
+    header(ui, pal, header_rect, &cols, &app.tabs[app.active], &mut app.col_w, actions);
+
+    let body = ui.available_rect_before_wrap();
+    app.page_rows = ((body.height() / ROW_H) as usize).max(1);
+    let tab = &mut app.tabs[app.active];
+    let band = &mut app.band;
+    let cut = &app.cut;
+
+    // Thin activity line while a load takes long enough to notice.
+    if tab.loading && tab.load_started.elapsed().as_millis() > 120 {
+        let t = ui.input(|i| i.time) as f32;
+        let w = body.width() * 0.25;
+        let x = body.left() + (body.width() + w) * (t * 0.9).fract() - w;
+        let bar = Rect::from_min_max(pos2(x.max(body.left()), body.top()), pos2((x + w).min(body.right()), body.top() + 2.0));
+        ui.painter().rect_filled(bar, 1.0, pal.accent);
+        ctx.request_repaint();
+    }
+
+    let n = tab.view.len();
+    let content_h = n as f32 * ROW_H;
+    let viewport_h = body.height();
+
+    // One-shot scroll requests (restoring a position, keeping the cursor visible).
+    let mut want: Option<f32> = None;
+    if let Some(s) = tab.set_scroll {
+        if s <= 0.0 || !tab.loading || content_h >= s + viewport_h {
+            want = Some(s);
+            tab.set_scroll = None;
+        }
+    }
+    if let Some(row) = tab.reveal_row.take() {
+        let cur = want.unwrap_or(tab.scroll_offset);
+        let (top, bottom) = (row as f32 * ROW_H, (row + 1) as f32 * ROW_H);
+        if top < cur {
+            want = Some(top);
+        } else if bottom > cur + viewport_h {
+            want = Some(bottom - viewport_h);
+        }
+    }
+
+    let mut area = ScrollArea::vertical()
+        .id_salt(("files", tab.id))
+        .auto_shrink([false, false])
+        .scroll_source(egui::scroll_area::ScrollSource { drag: false, ..egui::scroll_area::ScrollSource::ALL });
+    if let Some(offset) = want {
+        area = area.vertical_scroll_offset(offset.max(0.0));
+    }
+
+    let out = area.show_viewport(ui, |ui, viewport| {
+        let origin = ui.max_rect().min;
+        let width = ui.available_width();
+        let content = Rect::from_min_size(origin, vec2(width, content_h.max(viewport.height())));
+        let resp = ui.allocate_rect(content, Sense::click_and_drag());
+        let p = ui.painter().clone();
+        let clip = ui.clip_rect();
+        let mods = ui.input(|i| i.modifiers);
+        let row_at = |pos: Pos2| -> Option<usize> {
+            let y = pos.y - origin.y;
+            if y < 0.0 {
+                return None;
+            }
+            let r = (y / ROW_H) as usize;
+            (r < n).then_some(r)
+        };
+
+        // ---- mouse ----
+        if resp.clicked() {
+            match resp.interact_pointer_pos().and_then(row_at) {
+                Some(r) if mods.shift => tab.select_range_to(r, mods.command),
+                Some(r) if mods.command => tab.toggle(r),
+                Some(r) => tab.select_only(r),
+                None => tab.clear_selection(),
+            }
+        }
+        if resp.double_clicked() {
+            if let Some(r) = resp.interact_pointer_pos().and_then(row_at) {
+                actions.push(Action::OpenRow(r));
+            }
+        }
+        if resp.middle_clicked() {
+            if let Some(r) = resp.interact_pointer_pos().and_then(row_at) {
+                if tab.entry(r).is_dir() {
+                    actions.push(Action::NewTabAt(tab.entry_path(r)));
+                }
+            }
+        }
+        if resp.secondary_clicked() {
+            match resp.interact_pointer_pos().and_then(row_at) {
+                Some(r) => {
+                    if !tab.entry(r).selected {
+                        tab.select_only(r);
+                    }
+                }
+                None => tab.clear_selection(),
+            }
+        }
+
+        // Rubber-band selection.
+        if resp.drag_started_by(PointerButton::Primary) {
+            if let Some(start) = ui.input(|i| i.pointer.press_origin()) {
+                *band = Some(Band { start: start - origin, additive: mods.command });
+            }
+        }
+        let mut band_rect = None;
+        if let Some(b) = band.as_ref() {
+            match ui.input(|i| i.pointer.latest_pos()) {
+                Some(cur) if resp.dragged_by(PointerButton::Primary) => {
+                    let end = cur - origin;
+                    let (y0, y1) = (b.start.y.min(end.y), b.start.y.max(end.y));
+                    let lo = (y0.max(0.0) / ROW_H) as usize;
+                    if y1 >= 0.0 && lo < n {
+                        let hi = ((y1 / ROW_H) as usize).min(n - 1);
+                        tab.select_span(lo, hi, b.additive);
+                        let at = ((end.y.max(0.0) / ROW_H) as usize).min(n - 1);
+                        tab.focus = Some(at);
+                        tab.anchor = Some(((b.start.y.max(0.0) / ROW_H) as usize).min(n - 1));
+                    } else if !b.additive {
+                        tab.clear_selection();
+                    }
+                    band_rect = Some(Rect::from_two_pos(origin + b.start, cur));
+                    if cur.y < clip.top() + 18.0 {
+                        ui.scroll_with_delta(vec2(0.0, 16.0));
+                        ctx.request_repaint();
+                    } else if cur.y > clip.bottom() - 18.0 {
+                        ui.scroll_with_delta(vec2(0.0, -16.0));
+                        ctx.request_repaint();
+                    }
+                }
+                _ => *band = None,
+            }
+        }
+
+        resp.context_menu(|ui| context_menu(ui, tab, can_paste, show_hidden, actions));
+
+        // ---- rows ----
+        let first = (viewport.min.y / ROW_H).floor().max(0.0) as usize;
+        let last = ((viewport.max.y / ROW_H).ceil().max(0.0) as usize).min(n);
+        let hover_row = if band.is_none() { resp.hover_pos().and_then(row_at) } else { None };
+        let rename_row = tab.rename_row();
+        let font = FontId::proportional(13.5);
+        let small = FontId::proportional(12.5);
+
+        for vi in first..last {
+            let e = &tab.entries[tab.view[vi] as usize];
+            let y = origin.y + vi as f32 * ROW_H;
+            let row = Rect::from_min_max(pos2(origin.x + 5.0, y + 0.5), pos2(origin.x + width - 3.0, y + ROW_H - 0.5));
+            if e.selected {
+                p.rect_filled(row, 5.0, pal.sel);
+            } else if hover_row == Some(vi) {
+                p.rect_filled(row, 5.0, pal.hover);
+            }
+            if tab.focus == Some(vi) && !typing && tab.sel_count != 1 {
+                p.rect_stroke(row, 5.0, Stroke::new(1.0, pal.accent.gamma_multiply(0.8)), StrokeKind::Inside);
+            }
+
+            let faded = e.is_hidden() || (!cut.is_empty() && cut.contains(&fsx::entry_path(&tab.path, e)));
+            let icon_r = Rect::from_min_size(pos2(cols.left + 12.0, y), vec2(18.0, ROW_H));
+            icons::file(&p, fsx::kind_of(e), icons::centered(icon_r, 16.0), pal.dark, faded);
+
+            let name_l = cols.left + 38.0;
+            let name_color = if faded { pal.dim } else { pal.text };
+            let line = |l: f32, r: f32| Rect::from_min_max(pos2(l, y), pos2(r, y + ROW_H));
+
+            if rename_row == Some(vi) {
+                if let Some(rn) = tab.rename.as_mut() {
+                    let field = Rect::from_min_max(pos2(name_l - 5.0, y + 2.0), pos2(cols.name_r - 8.0, y + ROW_H - 2.0));
+                    p.rect_filled(field, 4.0, pal.field);
+                    p.rect_stroke(field, 4.0, Stroke::new(1.0, pal.accent), StrokeKind::Inside);
+                    let inner = field.shrink2(vec2(5.0, 0.0));
+                    let edit = TextEdit::singleline(&mut rn.text)
+                        .id(rename_id())
+                        .frame(false)
+                        .font(font.clone())
+                        .vertical_align(Align::Center)
+                        .desired_width(inner.width());
+                    let r = put_edit(ui, inner, edit);
+                    if rn.just_started {
+                        rn.just_started = false;
+                        r.request_focus();
+                        // Preselect the name without its extension.
+                        let stem = if e.is_dir() {
+                            rn.text.chars().count()
+                        } else {
+                            match rn.text.rfind('.') {
+                                Some(i) if i > 0 => rn.text[..i].chars().count(),
+                                _ => rn.text.chars().count(),
+                            }
+                        };
+                        let mut state = TextEdit::load_state(ui.ctx(), rename_id()).unwrap_or_default();
+                        state.cursor.set_char_range(Some(CCursorRange::two(CCursor::new(0), CCursor::new(stem))));
+                        TextEdit::store_state(ui.ctx(), rename_id(), state);
+                    } else if r.lost_focus() {
+                        if ui.input(|i| i.key_pressed(Key::Escape)) {
+                            actions.push(Action::CancelRename);
+                        } else {
+                            actions.push(Action::CommitRename(rn.text.clone()));
+                        }
+                    }
+                }
+            } else {
+                let name_r = line(name_l, cols.name_r - 10.0);
+                let used = text_in(&p, name_r, e.fname(), font.clone(), name_color, false);
+                // Search results also say where the item lives.
+                let parent = e.parent_rel();
+                if !parent.is_empty() {
+                    let rest = line(name_l + used + 12.0, cols.name_r - 10.0);
+                    if rest.width() > 40.0 {
+                        text_in(&p, rest, parent, small.clone(), pal.faint.lerp_to_gamma(pal.dim, 0.5), false);
+                    }
+                }
+            }
+
+            if let Some((l, r)) = cols.date {
+                text_in(&p, line(l + 10.0, r - 8.0), &fsx::fmt_time(e.modified), small.clone(), pal.dim, false);
+            }
+            if let Some((l, r)) = cols.kind {
+                text_in(&p, line(l + 10.0, r - 8.0), &fsx::type_name(e), small.clone(), pal.dim, false);
+            }
+            if let Some((l, r)) = cols.size {
+                if !e.is_dir() || e.flags & fsx::F_DRIVE != 0 {
+                    text_in(&p, line(l + 6.0, r - 12.0), &fsx::fmt_size(e.size), small.clone(), pal.dim, true);
+                }
+            }
+        }
+
+        if let Some(r) = band_rect {
+            let r = r.intersect(clip.expand(2.0));
+            p.rect_filled(r, 2.0, pal.accent.gamma_multiply(0.16));
+            p.rect_stroke(r, 2.0, Stroke::new(1.0, pal.accent.gamma_multiply(0.9)), StrokeKind::Inside);
+        }
+    });
+    tab.scroll_offset = out.state.offset.y;
+
+    // Empty states.
+    if n == 0 {
+        let p = ui.painter();
+        let c = pos2(body.center().x, body.top() + (body.height() * 0.38).min(160.0));
+        if let Some(err) = &tab.error {
+            p.text(c, Align2::CENTER_CENTER, "Can't show this folder", FontId::proportional(16.0), pal.text);
+            p.text(c + vec2(0.0, 26.0), Align2::CENTER_CENTER, err, FontId::proportional(13.0), pal.dim);
+        } else if !tab.loading {
+            let msg = if tab.search.is_some() {
+                "No matches found"
+            } else if !tab.filter.is_empty() {
+                "Nothing here matches. Press Enter to search subfolders"
+            } else {
+                "This folder is empty"
+            };
+            p.text(c, Align2::CENTER_CENTER, msg, FontId::proportional(14.0), pal.dim);
+        } else if tab.load_started.elapsed().as_millis() > 250 {
+            let msg = if tab.search.is_some() { "Searching…" } else { "Loading…" };
+            p.text(c, Align2::CENTER_CENTER, msg, FontId::proportional(14.0), pal.dim);
+        }
+    }
+}
+
+fn context_menu(ui: &mut Ui, tab: &Tab, can_paste: bool, show_hidden: bool, actions: &mut Vec<Action>) {
+    ui.set_min_width(220.0);
+    let mut item = |ui: &mut Ui, label: &str, shortcut: &str, enabled: bool, action: Action| {
+        if ui.add_enabled(enabled, Button::new(label).shortcut_text(shortcut)).clicked() {
+            actions.push(action);
+            ui.close();
+        }
+    };
+    let in_folder = !tab.path.as_os_str().is_empty();
+    let searching = tab.search.is_some();
+
+    if tab.sel_count > 0 {
+        let single = tab.single_selected();
+        item(ui, "Open", "Enter", true, Action::OpenSelection);
+        if let Some(vi) = single {
+            if tab.entry(vi).is_dir() {
+                item(ui, "Open in new tab", "Middle-click", true, Action::NewTabAt(tab.entry_path(vi)));
+            }
+            if searching {
+                item(ui, "Open containing folder", "", true, Action::OpenLocation);
+            }
+        }
+        ui.separator();
+        item(ui, "Cut", "Ctrl+X", in_folder, Action::Cut);
+        item(ui, "Copy", "Ctrl+C", in_folder, Action::Copy);
+        item(ui, "Copy path", "Ctrl+Shift+C", true, Action::CopyPath);
+        ui.separator();
+        item(ui, "Rename", "F2", single.is_some() && in_folder, Action::Rename);
+        item(ui, "Delete", "Del", in_folder, Action::Delete { permanent: false });
+        item(ui, "Delete permanently", "Shift+Del", in_folder, Action::Delete { permanent: true });
+        ui.separator();
+        item(ui, "Properties", "Alt+Enter", true, Action::Properties);
+    } else {
+        let here = in_folder && !searching;
+        item(ui, "New folder", "Ctrl+Shift+N", here, Action::NewFolder);
+        item(ui, "New file", "", here, Action::NewFile);
+        ui.separator();
+        item(ui, "Paste", "Ctrl+V", here && can_paste, Action::Paste);
+        item(ui, "Select all", "Ctrl+A", !tab.view.is_empty(), Action::SelectAll);
+        ui.separator();
+        item(ui, "Refresh", "F5", true, Action::Refresh);
+        item(ui, if show_hidden { "Hide hidden items" } else { "Show hidden items" }, "Ctrl+H", true, Action::ToggleHidden);
+        item(ui, "Open terminal here", "", in_folder, Action::Terminal);
+        item(ui, "Copy folder path", "", in_folder, Action::CopyPath);
+        ui.separator();
+        item(ui, "Properties", "Alt+Enter", in_folder, Action::Properties);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Dialogs
+// ---------------------------------------------------------------------------
+
+fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
+    let Some(dialog) = &app.dialog else { return };
+    let enter = ctx.input(|i| i.key_pressed(Key::Enter));
+    let frame = Frame::popup(&ctx.style()).inner_margin(Margin::same(20));
+    let modal = Modal::new(egui::Id::new("blitz-dialog")).frame(frame).show(ctx, |ui| {
+        ui.set_width(420.0);
+        ui.spacing_mut().item_spacing.y = 8.0;
+        match dialog {
+            Dialog::ConfirmDelete(paths) => {
+                ui.heading("Delete permanently?");
+                let what = if paths.len() == 1 {
+                    format!("“{}” will be deleted for good.", platform::display_name(&paths[0]))
+                } else {
+                    format!("{} items will be deleted for good.", fsx::fmt_count(paths.len() as u64))
+                };
+                ui.label(what);
+                ui.colored_label(pal.dim, "This skips the recycle bin and cannot be undone.");
+                button_row(ui, |ui| {
+                    let delete = Button::new(egui::RichText::new("Delete").color(Color32::WHITE)).fill(pal.error);
+                    if ui.add(delete).clicked() || enter {
+                        actions.push(Action::ConfirmedDelete(paths.clone()));
+                    }
+                    if ui.button("Cancel").clicked() {
+                        actions.push(Action::CloseDialog);
+                    }
+                });
+            }
+            Dialog::Properties(props) => {
+                ui.heading(&props.title);
+                ui.add_space(2.0);
+                let bytes = props.job.bytes.load(Ordering::Relaxed);
+                let files = props.job.files.load(Ordering::Relaxed);
+                let dirs = props.job.dirs.load(Ordering::Relaxed);
+                let done = props.job.done.load(Ordering::Relaxed);
+                egui::Grid::new("props").num_columns(2).spacing(vec2(18.0, 7.0)).show(ui, |ui| {
+                    for (k, v) in &props.rows {
+                        ui.colored_label(pal.dim, *k);
+                        ui.add(egui::Label::new(v).wrap());
+                        ui.end_row();
+                    }
+                    ui.colored_label(pal.dim, "Size");
+                    let mut size = format!("{}  ({} bytes)", fsx::fmt_size(bytes), fsx::fmt_count(bytes));
+                    if !done {
+                        size.push_str("  …");
+                    }
+                    ui.label(size);
+                    ui.end_row();
+                    if props.has_dirs {
+                        ui.colored_label(pal.dim, "Contains");
+                        ui.label(format!("{} files, {} folders", fsx::fmt_count(files), fsx::fmt_count(dirs)));
+                        ui.end_row();
+                    }
+                });
+                if !done {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(60));
+                }
+                button_row(ui, |ui| {
+                    if ui.button("Close").clicked() || enter {
+                        actions.push(Action::CloseDialog);
+                    }
+                });
+            }
+            Dialog::Errors { title, lines } => {
+                ui.heading(title);
+                ScrollArea::vertical().max_height(260.0).show(ui, |ui| {
+                    for line in lines {
+                        ui.add(egui::Label::new(egui::RichText::new(line).color(pal.dim)).wrap());
+                    }
+                });
+                button_row(ui, |ui| {
+                    if ui.button("Close").clicked() || enter {
+                        actions.push(Action::CloseDialog);
+                    }
+                });
+            }
+        }
+    });
+    if modal.should_close() {
+        actions.push(Action::CloseDialog);
+    }
+}

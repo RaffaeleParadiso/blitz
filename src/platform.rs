@@ -1,0 +1,409 @@
+//! OS integration: sidebar places, drives, WSL bridges, opening files and
+//! terminals, and path normalisation for whatever the user types.
+
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::Sender;
+
+#[cfg(windows)]
+use crate::fsx::{Entry, F_DIR, F_DRIVE, NO_TIME};
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[allow(dead_code)] // which variants are used depends on the OS
+pub enum PlaceIcon {
+    Home,
+    Desktop,
+    Documents,
+    Downloads,
+    Music,
+    Pictures,
+    Videos,
+    Computer,
+    Drive,
+    Removable,
+    Network,
+    Linux,
+}
+
+#[derive(Clone, Debug)]
+pub struct Place {
+    pub label: String,
+    pub path: PathBuf,
+    pub icon: PlaceIcon,
+}
+
+pub enum SidebarMsg {
+    Places(Vec<Place>),
+    Drives(Vec<Place>),
+    Extra(&'static str, Vec<Place>),
+}
+
+/// Name of the virtual root that lists the drives (Windows only; its path is empty).
+pub const ROOT_LABEL: &str = "This PC";
+
+/// Gathers everything the sidebar shows on a worker thread. Results arrive
+/// in pieces: known folders are instant, drives are fast, and the WSL distro
+/// list (which has to ask `wsl.exe`) trails in a moment later.
+pub fn scan_sidebar(tx: Sender<SidebarMsg>, ctx: eframe::egui::Context) {
+    std::thread::Builder::new()
+        .name("sidebar".into())
+        .spawn(move || {
+            let _ = tx.send(SidebarMsg::Places(quick_places()));
+            ctx.request_repaint();
+            let _ = tx.send(SidebarMsg::Drives(drives()));
+            ctx.request_repaint();
+            let (title, extra) = extras();
+            let _ = tx.send(SidebarMsg::Extra(title, extra));
+            ctx.request_repaint();
+        })
+        .ok();
+}
+
+fn quick_places() -> Vec<Place> {
+    let candidates = [
+        ("Home", dirs::home_dir(), PlaceIcon::Home),
+        ("Desktop", dirs::desktop_dir(), PlaceIcon::Desktop),
+        ("Documents", dirs::document_dir(), PlaceIcon::Documents),
+        ("Downloads", dirs::download_dir(), PlaceIcon::Downloads),
+        ("Pictures", dirs::picture_dir(), PlaceIcon::Pictures),
+        ("Music", dirs::audio_dir(), PlaceIcon::Music),
+        ("Videos", dirs::video_dir(), PlaceIcon::Videos),
+    ];
+    let mut out: Vec<Place> = Vec::new();
+    for (label, path, icon) in candidates {
+        let Some(path) = path else { continue };
+        if out.iter().any(|p| p.path == path) || !path.is_dir() {
+            continue;
+        }
+        out.push(Place { label: label.to_string(), path, icon });
+    }
+    out
+}
+
+pub fn home_dir() -> PathBuf {
+    dirs::home_dir().unwrap_or_else(|| PathBuf::from(if cfg!(windows) { "C:\\" } else { "/" }))
+}
+
+// ------------------------------- Windows ----------------------------------
+
+#[cfg(windows)]
+fn drive_letters() -> Vec<(String, u32)> {
+    use windows_sys::Win32::Storage::FileSystem::{GetDriveTypeW, GetLogicalDrives};
+    let mut out = Vec::new();
+    // SAFETY: plain Win32 calls with a NUL-terminated root path.
+    unsafe {
+        let mask = GetLogicalDrives();
+        for i in 0..26u32 {
+            if mask & (1 << i) != 0 {
+                let root = format!("{}:\\", (b'A' + i as u8) as char);
+                let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+                out.push((root, GetDriveTypeW(wide.as_ptr())));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(windows)]
+fn drives() -> Vec<Place> {
+    let mut out = vec![Place { label: ROOT_LABEL.to_string(), path: PathBuf::new(), icon: PlaceIcon::Computer }];
+    for (root, kind) in drive_letters() {
+        let (what, icon) = match kind {
+            2 => ("Removable", PlaceIcon::Removable),
+            4 => ("Network", PlaceIcon::Network),
+            5 => ("Optical", PlaceIcon::Removable),
+            _ => ("Local disk", PlaceIcon::Drive),
+        };
+        out.push(Place { label: format!("{what} ({})", &root[..2]), path: PathBuf::from(root), icon });
+    }
+    out
+}
+
+/// Rows for the virtual "This PC" folder: one per drive, sized by capacity.
+#[cfg(windows)]
+pub fn drive_entries() -> Vec<Entry> {
+    use windows_sys::Win32::Storage::FileSystem::GetDiskFreeSpaceExW;
+    drive_letters()
+        .into_iter()
+        .map(|(root, _)| {
+            let wide: Vec<u16> = root.encode_utf16().chain(std::iter::once(0)).collect();
+            let mut total = 0u64;
+            // SAFETY: NUL-terminated path, valid out-pointer, the others may be null.
+            unsafe {
+                GetDiskFreeSpaceExW(wide.as_ptr(), std::ptr::null_mut(), &mut total, std::ptr::null_mut());
+            }
+            Entry::new(root, total, NO_TIME, F_DIR | F_DRIVE)
+        })
+        .collect()
+}
+
+/// WSL distros, reachable from Windows as `\\wsl.localhost\<name>`.
+#[cfg(windows)]
+fn extras() -> (&'static str, Vec<Place>) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut out = Vec::new();
+    let result = std::process::Command::new("wsl.exe").args(["-l", "-q"]).creation_flags(CREATE_NO_WINDOW).output();
+    if let Ok(o) = result {
+        // wsl.exe prints UTF-16LE.
+        let wide: Vec<u16> = o.stdout.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        for line in String::from_utf16_lossy(&wide).lines() {
+            let name = line.trim().trim_matches('\0');
+            if name.is_empty() || name.starts_with("docker-desktop") {
+                continue;
+            }
+            out.push(Place {
+                label: name.to_string(),
+                path: PathBuf::from(format!(r"\\wsl.localhost\{name}\")),
+                icon: PlaceIcon::Linux,
+            });
+        }
+    }
+    ("Linux (WSL)", out)
+}
+
+// -------------------------------- Unix ------------------------------------
+
+#[cfg(unix)]
+pub fn is_wsl() -> bool {
+    std::env::var_os("WSL_DISTRO_NAME").is_some() || Path::new("/proc/sys/fs/binfmt_misc/WSLInterop").exists()
+}
+
+#[cfg(unix)]
+fn mounts() -> Vec<PathBuf> {
+    let Ok(text) = std::fs::read_to_string("/proc/mounts") else { return Vec::new() };
+    let mut out: Vec<PathBuf> = Vec::new();
+    for line in text.lines() {
+        let Some(mp) = line.split_whitespace().nth(1) else { continue };
+        // /proc/mounts escapes spaces as \040.
+        let mp = mp.replace("\\040", " ");
+        let wanted = ["/mnt/", "/media/", "/run/media/"].iter().any(|p| mp.starts_with(p));
+        if !wanted || mp.starts_with("/mnt/wsl") {
+            continue;
+        }
+        let p = PathBuf::from(mp);
+        if !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+#[cfg(unix)]
+fn drives() -> Vec<Place> {
+    let mut out = vec![Place { label: "File system".to_string(), path: PathBuf::from("/"), icon: PlaceIcon::Computer }];
+    if !is_wsl() {
+        for mp in mounts() {
+            let label = mp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            out.push(Place { label, path: mp, icon: PlaceIcon::Removable });
+        }
+    }
+    out
+}
+
+/// Under WSL2 the Windows drives are mounted at `/mnt/<letter>`.
+#[cfg(unix)]
+fn extras() -> (&'static str, Vec<Place>) {
+    let mut out = Vec::new();
+    if is_wsl() {
+        for mp in mounts() {
+            let name = mp.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            let label = if name.len() == 1 { format!("{}: drive", name.to_uppercase()) } else { name };
+            out.push(Place { label, path: mp, icon: PlaceIcon::Drive });
+        }
+    }
+    ("Windows", out)
+}
+
+// --------------------------- Paths and launching ---------------------------
+
+/// The folder above `path`. On Windows the parent of a drive (or of a network
+/// share) is the virtual "This PC" root, whose path is empty.
+pub fn parent_of(path: &Path) -> Option<PathBuf> {
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => Some(p.to_path_buf()),
+        _ if cfg!(windows) => Some(PathBuf::new()),
+        _ => None,
+    }
+}
+
+/// Short name for tabs and breadcrumbs.
+pub fn display_name(path: &Path) -> String {
+    if path.as_os_str().is_empty() {
+        return ROOT_LABEL.to_string();
+    }
+    match path.file_name() {
+        Some(n) => n.to_string_lossy().into_owned(),
+        None => {
+            let s = path.to_string_lossy();
+            let trimmed = s.trim_end_matches(['\\', '/']);
+            if trimmed.is_empty() { s.into_owned() } else { trimmed.to_string() }
+        }
+    }
+}
+
+/// Turns address-bar input into a path: strips quotes, expands `~`, and
+/// translates between Windows and WSL spellings so that either form can be
+/// pasted on either side (`C:\Users` <-> `/mnt/c/Users`).
+pub fn normalize_input(text: &str) -> PathBuf {
+    let t = text.trim().trim_matches('"').trim();
+    if t.is_empty() {
+        return home_dir();
+    }
+    if t == "~" {
+        return home_dir();
+    }
+    if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\")) {
+        return home_dir().join(rest);
+    }
+    let b = t.as_bytes();
+    let drive_style = b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':';
+
+    #[cfg(windows)]
+    {
+        if drive_style {
+            let rest = t[2..].replace('/', "\\");
+            let rest = rest.trim_start_matches('\\');
+            return PathBuf::from(format!("{}:\\{}", (b[0] as char).to_ascii_uppercase(), rest));
+        }
+        // /mnt/c/Users -> C:\Users
+        if let Some(rest) = t.strip_prefix("/mnt/") {
+            let rb = rest.as_bytes();
+            if !rb.is_empty() && rb[0].is_ascii_alphabetic() && (rb.len() == 1 || rb[1] == b'/') {
+                let tail = rest[1..].trim_start_matches('/').replace('/', "\\");
+                return PathBuf::from(format!("{}:\\{}", (rb[0] as char).to_ascii_uppercase(), tail));
+            }
+        }
+        PathBuf::from(t.replace('/', "\\"))
+    }
+    #[cfg(unix)]
+    {
+        // C:\Users -> /mnt/c/Users (only meaningful under WSL, harmless elsewhere)
+        if drive_style {
+            let tail = t[2..].replace('\\', "/");
+            let tail = tail.trim_start_matches('/');
+            return PathBuf::from(format!("/mnt/{}/{}", (b[0] as char).to_ascii_lowercase(), tail));
+        }
+        PathBuf::from(t)
+    }
+}
+
+/// Opens a file with its default application.
+pub fn open_path(path: &Path) -> Result<(), String> {
+    match open::that_detached(path) {
+        Ok(()) => Ok(()),
+        Err(e) => {
+            #[cfg(unix)]
+            if is_wsl() && open_via_windows(path) {
+                return Ok(());
+            }
+            Err(format!("Could not open {}: {e}", path.display()))
+        }
+    }
+}
+
+/// WSL fallback when no Linux opener is installed: hand the file to Windows.
+#[cfg(unix)]
+fn open_via_windows(path: &Path) -> bool {
+    use std::process::{Command, Stdio};
+    let Ok(out) = Command::new("wslpath").arg("-w").arg(path).output() else { return false };
+    let win = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if win.is_empty() {
+        return false;
+    }
+    Command::new("explorer.exe").arg(win).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok()
+}
+
+/// Opens a terminal in `dir`.
+pub fn open_terminal(dir: &Path) -> Result<(), String> {
+    use std::process::Command;
+    #[cfg(windows)]
+    {
+        if Command::new("wt.exe").arg("-d").arg(dir).spawn().is_ok() {
+            return Ok(());
+        }
+        Command::new("cmd.exe")
+            .args(["/C", "start", "", "powershell.exe", "-NoExit"])
+            .current_dir(dir)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("Could not start a terminal: {e}"))
+    }
+    #[cfg(unix)]
+    {
+        use std::process::Stdio;
+        if is_wsl() && Command::new("wt.exe").arg("-d").arg(dir).stderr(Stdio::null()).spawn().is_ok() {
+            return Ok(());
+        }
+        let candidates: [(&str, &[&str]); 6] = [
+            ("x-terminal-emulator", &[]),
+            ("gnome-terminal", &[]),
+            ("konsole", &[]),
+            ("xfce4-terminal", &[]),
+            ("alacritty", &[]),
+            ("xterm", &[]),
+        ];
+        for (bin, args) in candidates {
+            if Command::new(bin).args(args).current_dir(dir).stderr(Stdio::null()).spawn().is_ok() {
+                return Ok(());
+            }
+        }
+        Err("No terminal emulator found".to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parents() {
+        #[cfg(windows)]
+        {
+            assert_eq!(parent_of(Path::new(r"C:\Users\x")), Some(PathBuf::from(r"C:\Users")));
+            assert_eq!(parent_of(Path::new(r"C:\")), Some(PathBuf::new()));
+            assert_eq!(parent_of(Path::new(r"\\wsl.localhost\Ubuntu\")), Some(PathBuf::new()));
+            assert_eq!(parent_of(Path::new(r"\\wsl.localhost\Ubuntu\home")), Some(PathBuf::from(r"\\wsl.localhost\Ubuntu\")));
+            assert_eq!(parent_of(Path::new("")), None);
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(parent_of(Path::new("/home/x")), Some(PathBuf::from("/home")));
+            assert_eq!(parent_of(Path::new("/")), None);
+        }
+    }
+
+    #[test]
+    fn input_paths() {
+        #[cfg(windows)]
+        {
+            assert_eq!(normalize_input(r#""C:\Users""#), PathBuf::from(r"C:\Users"));
+            assert_eq!(normalize_input("c:"), PathBuf::from(r"C:\"));
+            assert_eq!(normalize_input("C:/Users/x"), PathBuf::from(r"C:\Users\x"));
+            assert_eq!(normalize_input("/mnt/d/work/a"), PathBuf::from(r"D:\work\a"));
+            assert_eq!(normalize_input("/mnt/c"), PathBuf::from(r"C:\"));
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(normalize_input(r"C:\Users\x"), PathBuf::from("/mnt/c/Users/x"));
+            assert_eq!(normalize_input(" /etc "), PathBuf::from("/etc"));
+        }
+    }
+
+    #[test]
+    fn names() {
+        #[cfg(windows)]
+        {
+            assert_eq!(display_name(Path::new(r"C:\")), "C:");
+            assert_eq!(display_name(Path::new(r"C:\Users")), "Users");
+            assert_eq!(display_name(Path::new("")), ROOT_LABEL);
+        }
+        #[cfg(unix)]
+        {
+            assert_eq!(display_name(Path::new("/")), "/");
+            assert_eq!(display_name(Path::new("/etc")), "etc");
+        }
+    }
+}

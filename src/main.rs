@@ -1,0 +1,203 @@
+//! Blitz: a very fast file explorer for Windows and Linux / WSL2.
+//!
+//! Usage: `blitz [FOLDER]`
+//!   --bench FOLDER        time the directory lister and exit
+//!   --dark | --light      force a theme (default: follow the system)
+//!   --screenshot FILE     self-test: run the scripted steps, save a PNG, exit
+//!     steps: --click X,Y  --dclick X,Y  --rclick X,Y  --ctrlclick X,Y  --shiftclick X,Y
+//!            --drag X,Y X,Y  --key ctrl+shift+n  --type TEXT  --wait FRAMES  --shot FILE
+//!            --select N  --filter TEXT  --deep  --props  --rename  --hidden
+
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
+mod app;
+mod fonts;
+mod fsx;
+mod icons;
+mod loader;
+mod ops;
+mod platform;
+mod tab;
+mod view;
+
+use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
+use std::time::Instant;
+
+use eframe::egui;
+
+use app::{Hook, Options};
+
+fn main() -> eframe::Result {
+    let mut opts = Options::default();
+    let mut bench: Option<PathBuf> = None;
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--bench" => bench = args.next().map(PathBuf::from),
+            "--dark" => opts.dark = Some(true),
+            "--light" => opts.dark = Some(false),
+            "--screenshot" => opts.screenshot = args.next().map(PathBuf::from),
+            "--select" => opts.hooks.push(Hook::Select(args.next().and_then(|n| n.parse().ok()).unwrap_or(1))),
+            "--filter" => opts.hooks.push(Hook::Filter(args.next().unwrap_or_default())),
+            "--deep" => opts.hooks.push(Hook::Deep),
+            "--props" => opts.hooks.push(Hook::Props),
+            "--rename" => opts.hooks.push(Hook::Rename),
+            "--hidden" => opts.hooks.push(Hook::Hidden),
+            "--click" | "--dclick" | "--rclick" | "--ctrlclick" | "--shiftclick" => {
+                let Some(pos) = args.next().and_then(|s| parse_pos(&s)) else { continue };
+                let (button, count) = match arg.as_str() {
+                    "--rclick" => (egui::PointerButton::Secondary, 1),
+                    "--dclick" => (egui::PointerButton::Primary, 2),
+                    _ => (egui::PointerButton::Primary, 1),
+                };
+                let modifiers = match arg.as_str() {
+                    "--ctrlclick" => egui::Modifiers::COMMAND | egui::Modifiers::CTRL,
+                    "--shiftclick" => egui::Modifiers::SHIFT,
+                    _ => egui::Modifiers::NONE,
+                };
+                opts.hooks.push(Hook::Click { pos, button, modifiers, count });
+            }
+            "--drag" => {
+                let (from, to) = (args.next().and_then(|s| parse_pos(&s)), args.next().and_then(|s| parse_pos(&s)));
+                if let (Some(from), Some(to)) = (from, to) {
+                    opts.hooks.push(Hook::Drag(from, to));
+                }
+            }
+            "--key" => {
+                if let Some((modifiers, key)) = args.next().and_then(|s| parse_key(&s)) {
+                    opts.hooks.push(Hook::Key(modifiers, key));
+                }
+            }
+            "--type" => opts.hooks.push(Hook::Type(args.next().unwrap_or_default())),
+            "--wait" => opts.hooks.push(Hook::Wait(args.next().and_then(|n| n.parse().ok()).unwrap_or(10))),
+            "--shot" => {
+                opts.hooks.push(Hook::Wait(8));
+                opts.hooks.push(Hook::Shot(args.next().map(PathBuf::from).unwrap_or_default()));
+            }
+            other if !other.starts_with("--") => opts.start = Some(platform::normalize_input(other)),
+            other => eprintln!("ignoring unknown option {other}"),
+        }
+    }
+
+    if let Some(dir) = bench {
+        run_bench(&dir);
+        return Ok(());
+    }
+
+    let viewport = egui::ViewportBuilder::default()
+        .with_title("Blitz")
+        .with_app_id("blitz")
+        .with_inner_size([1120.0, 720.0])
+        .with_min_inner_size([560.0, 340.0])
+        .with_icon(app_icon())
+        .with_drag_and_drop(true);
+    let native = eframe::NativeOptions { viewport, vsync: true, ..Default::default() };
+    eframe::run_native("Blitz", native, Box::new(move |cc| Ok(Box::new(app::App::new(cc, opts)))))
+}
+
+/// "X,Y" in points.
+fn parse_pos(s: &str) -> Option<egui::Pos2> {
+    let (x, y) = s.split_once(',')?;
+    Some(egui::pos2(x.trim().parse().ok()?, y.trim().parse().ok()?))
+}
+
+/// "ctrl+shift+n", "F2", "alt+ArrowLeft", ...
+fn parse_key(s: &str) -> Option<(egui::Modifiers, egui::Key)> {
+    let mut modifiers = egui::Modifiers::NONE;
+    let mut key = None;
+    for part in s.split('+') {
+        match part.to_ascii_lowercase().as_str() {
+            "ctrl" => modifiers = modifiers | egui::Modifiers::COMMAND | egui::Modifiers::CTRL,
+            "shift" => modifiers = modifiers | egui::Modifiers::SHIFT,
+            "alt" => modifiers = modifiers | egui::Modifiers::ALT,
+            _ => key = egui::Key::from_name(part),
+        }
+    }
+    Some((modifiers, key?))
+}
+
+/// Times the lister on its own (no window): `blitz --bench C:\Windows\System32`.
+fn run_bench(dir: &std::path::Path) {
+    attach_console();
+    let cancel = AtomicBool::new(false);
+    let mut best = f64::MAX;
+    let mut count = 0;
+    let mut sort_ms = 0.0;
+    for _ in 0..7 {
+        let mut all = Vec::new();
+        let t = Instant::now();
+        if let Err(e) = fsx::list_dir(dir, &cancel, &mut |batch| all.extend(batch)) {
+            println!("cannot list {}: {e}", dir.display());
+            return;
+        }
+        best = best.min(t.elapsed().as_secs_f64() * 1e3);
+        let t = Instant::now();
+        fsx::sort_entries(&mut all, fsx::SortKey::Name, true);
+        sort_ms = t.elapsed().as_secs_f64() * 1e3;
+        count = all.len();
+    }
+    println!("{}: {count} entries, list {best:.2} ms (best of 7), sort {sort_ms:.2} ms", dir.display());
+
+    // The same folder through the standard library, building the same rows.
+    let mut std_best = f64::MAX;
+    for _ in 0..7 {
+        let t = Instant::now();
+        let mut all = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let Ok(md) = e.metadata() else { continue };
+                let name = e.file_name().to_string_lossy().into_owned();
+                let flags = if md.is_dir() { fsx::F_DIR } else { 0 };
+                all.push(fsx::Entry::new(name, md.len(), loader::unix_mtime(&md), flags));
+            }
+        }
+        std::hint::black_box(&all);
+        std_best = std_best.min(t.elapsed().as_secs_f64() * 1e3);
+    }
+    println!("  via std::fs::read_dir + metadata: {std_best:.2} ms");
+}
+
+/// Release builds are GUI-subsystem programs on Windows, so `--bench` has to
+/// attach to the console it was started from to be able to print.
+fn attach_console() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Console::{ATTACH_PARENT_PROCESS, AttachConsole};
+        // SAFETY: no pointers involved; failure just means there is no parent console.
+        unsafe {
+            AttachConsole(ATTACH_PARENT_PROCESS);
+        }
+    }
+}
+
+/// A small folder icon drawn in code, so the binary carries no image assets.
+fn app_icon() -> egui::IconData {
+    const N: usize = 64;
+    let mut rgba = vec![0u8; N * N * 4];
+    let inside = |x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32| -> bool {
+        if x < x0 || x > x1 || y < y0 || y > y1 {
+            return false;
+        }
+        let cx = x.clamp(x0 + r, x1 - r);
+        let cy = y.clamp(y0 + r, y1 - r);
+        (x - cx).powi(2) + (y - cy).powi(2) <= r * r
+    };
+    for py in 0..N {
+        for px in 0..N {
+            let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
+            let color = if inside(x, y, 5.0, 22.0, 59.0, 54.0, 6.0) {
+                Some([0xF6, 0xC4, 0x4F])
+            } else if inside(x, y, 5.0, 10.0, 30.0, 30.0, 5.0) || inside(x, y, 5.0, 16.0, 59.0, 40.0, 6.0) {
+                Some([0xD9, 0x9A, 0x1E])
+            } else {
+                None
+            };
+            if let Some([r, g, b]) = color {
+                let i = (py * N + px) * 4;
+                rgba[i..i + 4].copy_from_slice(&[r, g, b, 0xFF]);
+            }
+        }
+    }
+    egui::IconData { rgba, width: N as u32, height: N as u32 }
+}
