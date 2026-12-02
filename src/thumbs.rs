@@ -1,6 +1,11 @@
-//! Image thumbnails for the icon view. Images are decoded and scaled on a
-//! small pool of worker threads and uploaded as textures; the UI only ever
-//! asks "is it ready yet?" and draws the generic icon until it is.
+//! Thumbnails for the icon view. They are produced on a small pool of worker
+//! threads and uploaded as textures; the UI only ever asks "is it ready yet?"
+//! and draws the generic icon until it is.
+//!
+//! Common image formats are decoded here. Everything else (videos, audio
+//! cover art, PDFs and other documents) is asked of the operating system:
+//! the Windows shell's thumbnail providers, or `ffmpeg` / `pdftoppm` on Linux
+//! when they are installed.
 //!
 //! Requests form a stack, so whatever scrolled into view most recently is
 //! decoded first and requests that scrolled away long ago are dropped.
@@ -11,6 +16,8 @@ use std::sync::mpsc::{Receiver, Sender, channel};
 use std::sync::{Arc, Condvar, Mutex};
 
 use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions};
+
+use crate::fsx::Kind;
 
 /// Longest side of a stored thumbnail, in pixels.
 const THUMB_PX: u32 = 256;
@@ -103,10 +110,6 @@ impl Thumbs {
         let frame = self.frame;
         let fresh = self.slots.get(path).is_some_and(|s| s.stamp == stamp);
         if !fresh {
-            if size > MAX_FILE_BYTES {
-                self.slots.insert(path.to_path_buf(), Slot { stamp, state: State::Failed, last_used: frame });
-                return None;
-            }
             self.slots.insert(path.to_path_buf(), Slot { stamp, state: State::Pending, last_used: frame });
             self.request(path.to_path_buf(), stamp, ctx);
         }
@@ -143,6 +146,7 @@ impl Thumbs {
 }
 
 fn worker(shared: Arc<Shared>, tx: Sender<(PathBuf, Stamp, Option<TextureHandle>)>, ctx: Context) {
+    system::init_thread();
     loop {
         let job = {
             let mut stack = shared.stack.lock().unwrap();
@@ -162,10 +166,24 @@ fn worker(shared: Arc<Shared>, tx: Sender<(PathBuf, Stamp, Option<TextureHandle>
     }
 }
 
-/// Decodes an image file and scales it down to thumbnail size.
+/// Whether it is worth asking for a thumbnail of this kind of file.
+pub fn wanted(kind: Kind, ext: &str) -> bool {
+    supported(ext) || system::handles(kind, ext)
+}
+
+/// Produces the thumbnail for one file: our own decoder for common image
+/// formats, the operating system for everything else.
 pub fn decode(path: &Path) -> Option<ColorImage> {
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+    if supported(ext) { decode_image(path) } else { system::thumbnail(path) }
+}
+
+fn decode_image(path: &Path) -> Option<ColorImage> {
     use image::ImageDecoder;
 
+    if std::fs::metadata(path).ok()?.len() > MAX_FILE_BYTES {
+        return None;
+    }
     let mut reader = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_alloc = Some(1024 * 1024 * 1024);
@@ -173,18 +191,228 @@ pub fn decode(path: &Path) -> Option<ColorImage> {
     let mut decoder = reader.into_decoder().ok()?;
     let orientation = decoder.orientation().ok();
     let image = image::DynamicImage::from_decoder(decoder).ok()?;
-    let mut small = if image.width() > THUMB_PX || image.height() > THUMB_PX {
-        image.thumbnail(THUMB_PX, THUMB_PX)
-    } else {
-        image
-    };
+    let mut small = shrink(image);
     // Photos are often stored sideways with a rotation note; honour it.
     if let Some(orientation) = orientation {
         small.apply_orientation(orientation);
     }
-    let rgba = small.into_rgba8();
+    Some(to_color_image(small))
+}
+
+fn shrink(image: image::DynamicImage) -> image::DynamicImage {
+    if image.width() > THUMB_PX || image.height() > THUMB_PX { image.thumbnail(THUMB_PX, THUMB_PX) } else { image }
+}
+
+fn to_color_image(image: image::DynamicImage) -> ColorImage {
+    let rgba = image.into_rgba8();
     let size = [rgba.width() as usize, rgba.height() as usize];
-    Some(ColorImage::from_rgba_unmultiplied(size, rgba.as_raw()))
+    ColorImage::from_rgba_unmultiplied(size, rgba.as_raw())
+}
+
+/// Thumbnails from the Windows shell: whatever Explorer itself can preview
+/// (videos, album art, and documents that have a thumbnail provider installed).
+#[cfg(windows)]
+mod system {
+    use super::*;
+
+    pub fn init_thread() {
+        use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx};
+        // SAFETY: plain per-thread COM initialisation; the thread lives for the whole run.
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+        }
+    }
+
+    pub fn handles(kind: Kind, _ext: &str) -> bool {
+        matches!(kind, Kind::Image | Kind::Video | Kind::Audio | Kind::Doc)
+    }
+
+    pub fn thumbnail(path: &Path) -> Option<ColorImage> {
+        if let Some(image) = shell_thumbnail(path) {
+            return Some(image);
+        }
+        // No thumbnail provider for PDFs is installed on most machines, but
+        // Windows ships a PDF engine: render the first page with it.
+        let is_pdf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+        if is_pdf { pdf_first_page(path) } else { None }
+    }
+
+    /// Renders page one of a PDF with the system's own PDF engine.
+    fn pdf_first_page(path: &Path) -> Option<ColorImage> {
+        use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
+        use windows::Storage::StorageFile;
+        use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
+        use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx};
+        use windows::core::HSTRING;
+
+        let path = path.to_path_buf();
+        // These calls block until done, which they may only do on a
+        // multithreaded-apartment thread; the thumbnail workers are not one.
+        let render = move || -> Option<Vec<u8>> {
+            // SAFETY: plain per-thread COM initialisation on a thread of our own.
+            unsafe {
+                let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            }
+            let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str())).ok()?.join().ok()?;
+            let document = PdfDocument::LoadFromFileAsync(&file).ok()?.join().ok()?;
+            let page = document.GetPage(0).ok()?;
+            let size = page.Size().ok()?;
+            let scale = THUMB_PX as f32 / size.Width.max(size.Height).max(1.0);
+            let options = PdfPageRenderOptions::new().ok()?;
+            options.SetDestinationWidth((size.Width * scale).round().max(1.0) as u32).ok()?;
+            options.SetDestinationHeight((size.Height * scale).round().max(1.0) as u32).ok()?;
+            let stream = InMemoryRandomAccessStream::new().ok()?;
+            page.RenderWithOptionsToStreamAsync(&stream, &options).ok()?.join().ok()?;
+            let len = u32::try_from(stream.Size().ok()?).ok()?;
+            let reader = DataReader::CreateDataReader(&stream.GetInputStreamAt(0).ok()?).ok()?;
+            reader.LoadAsync(len).ok()?.join().ok()?;
+            let mut bytes = vec![0u8; len as usize];
+            reader.ReadBytes(&mut bytes).ok()?;
+            Some(bytes)
+        };
+        let bytes = std::thread::spawn(render).join().ok()??;
+        let image = image::load_from_memory(&bytes).ok()?;
+        Some(to_color_image(shrink(image)))
+    }
+
+    fn shell_thumbnail(path: &Path) -> Option<ColorImage> {
+        use std::ffi::c_void;
+        use windows::Win32::Foundation::SIZE;
+        use windows::Win32::Graphics::Gdi::{
+            BI_RGB, BITMAP, BITMAPINFO, BITMAPINFOHEADER, DIB_RGB_COLORS, DeleteObject, GetDC, GetDIBits, GetObjectW,
+            HGDIOBJ, ReleaseDC,
+        };
+        use windows::Win32::System::Com::IBindCtx;
+        use windows::Win32::UI::Shell::{IShellItemImageFactory, SHCreateItemFromParsingName, SIIGBF_THUMBNAILONLY};
+        use windows::core::HSTRING;
+
+        // SAFETY: the bitmap handle is owned by us and deleted before returning;
+        // the pixel buffer passed to GetDIBits is exactly width * height * 4 bytes.
+        unsafe {
+            let factory: IShellItemImageFactory =
+                SHCreateItemFromParsingName(&HSTRING::from(path.as_os_str()), None::<&IBindCtx>).ok()?;
+            let side = THUMB_PX as i32;
+            // THUMBNAILONLY: fail rather than hand back the file-type icon.
+            let bitmap = factory.GetImage(SIZE { cx: side, cy: side }, SIIGBF_THUMBNAILONLY).ok()?;
+            let handle = HGDIOBJ(bitmap.0);
+
+            let mut info = BITMAP::default();
+            let got = GetObjectW(handle, size_of::<BITMAP>() as i32, Some(&mut info as *mut _ as *mut c_void));
+            let (w, h) = (info.bmWidth, info.bmHeight.abs());
+            if got == 0 || w <= 0 || h <= 0 || w > 4096 || h > 4096 {
+                let _ = DeleteObject(handle);
+                return None;
+            }
+            let mut pixels = vec![0u8; w as usize * h as usize * 4];
+            let mut format = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h, // top-down rows
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let dc = GetDC(None);
+            let rows = GetDIBits(dc, bitmap, 0, h as u32, Some(pixels.as_mut_ptr() as *mut c_void), &mut format, DIB_RGB_COLORS);
+            ReleaseDC(None, dc);
+            let _ = DeleteObject(handle);
+            if rows == 0 {
+                return None;
+            }
+            // BGRA to RGBA. Bitmaps without an alpha channel report alpha 0 everywhere.
+            let no_alpha = pixels.chunks_exact(4).all(|px| px[3] == 0);
+            for px in pixels.chunks_exact_mut(4) {
+                px.swap(0, 2);
+                if no_alpha {
+                    px[3] = 255;
+                }
+            }
+            Some(ColorImage::from_rgba_premultiplied([w as usize, h as usize], &pixels))
+        }
+    }
+}
+
+/// Thumbnails from command-line tools, when they are installed:
+/// `ffmpeg` for a video frame or album art, `pdftoppm` for a PDF's first page.
+#[cfg(not(windows))]
+mod system {
+    use super::*;
+    use std::process::{Command, Stdio};
+    use std::sync::OnceLock;
+    use std::time::Duration;
+
+    pub fn init_thread() {}
+
+    /// Looks `name` up on the PATH once.
+    fn tool(name: &'static str) -> Option<&'static PathBuf> {
+        static FFMPEG: OnceLock<Option<PathBuf>> = OnceLock::new();
+        static PDFTOPPM: OnceLock<Option<PathBuf>> = OnceLock::new();
+        let slot = if name == "ffmpeg" { &FFMPEG } else { &PDFTOPPM };
+        slot.get_or_init(|| {
+            let path = std::env::var_os("PATH")?;
+            std::env::split_paths(&path).map(|dir| dir.join(name)).find(|p| p.is_file())
+        })
+        .as_ref()
+    }
+
+    pub fn handles(kind: Kind, ext: &str) -> bool {
+        match kind {
+            Kind::Video | Kind::Audio => tool("ffmpeg").is_some(),
+            Kind::Doc => ext.eq_ignore_ascii_case("pdf") && tool("pdftoppm").is_some(),
+            _ => false,
+        }
+    }
+
+    /// Runs a tool that writes an image to its standard output, giving up
+    /// (and killing it) if it takes too long.
+    fn capture(mut cmd: Command) -> Option<Vec<u8>> {
+        use std::io::Read;
+        let mut child = cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().ok()?;
+        let mut out = child.stdout.take()?;
+        let (tx, rx) = channel();
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            let _ = out.read_to_end(&mut bytes);
+            let _ = tx.send(bytes);
+        });
+        let bytes = rx.recv_timeout(Duration::from_secs(12)).ok();
+        if bytes.is_none() {
+            let _ = child.kill();
+        }
+        let _ = child.wait();
+        bytes.filter(|b| !b.is_empty())
+    }
+
+    pub fn thumbnail(path: &Path) -> Option<ColorImage> {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
+        let bytes = if ext.eq_ignore_ascii_case("pdf") {
+            let mut cmd = Command::new(tool("pdftoppm")?);
+            cmd.args(["-png", "-f", "1", "-l", "1", "-scale-to", "256"]).arg(path);
+            capture(cmd)?
+        } else {
+            let ffmpeg = tool("ffmpeg")?;
+            // A frame a moment in (the very first one is often black); for
+            // short clips and audio files, whatever picture comes first.
+            let frame = |seek: Option<&str>| {
+                let mut cmd = Command::new(ffmpeg);
+                cmd.args(["-v", "error", "-nostdin"]);
+                if let Some(at) = seek {
+                    cmd.args(["-ss", at]);
+                }
+                cmd.arg("-i").arg(path);
+                cmd.args(["-frames:v", "1", "-vf", "scale=256:256:force_original_aspect_ratio=decrease"]);
+                cmd.args(["-f", "image2pipe", "-vcodec", "png", "pipe:1"]);
+                capture(cmd)
+            };
+            frame(Some("1")).or_else(|| frame(None))?
+        };
+        let image = image::load_from_memory(&bytes).ok()?;
+        Some(to_color_image(shrink(image)))
+    }
 }
 
 #[cfg(test)]

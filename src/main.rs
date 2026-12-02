@@ -5,6 +5,7 @@
 //!   --dark | --light      force a theme (default: follow the system)
 //!   --fresh               ignore and do not save remembered settings
 //!   --at X,Y  --size W,H  window position and size, in points
+//!   --wayland             (Linux) native Wayland window; files cannot be dragged out
 //!   --screenshot FILE     self-test: run the scripted steps, save a PNG, exit
 //!     steps: --click X,Y  --dclick X,Y  --rclick X,Y  --ctrlclick X,Y  --shiftclick X,Y
 //!            --drag X,Y X,Y  --press X,Y  --move X,Y  --release X,Y
@@ -17,6 +18,7 @@
 mod app;
 mod fonts;
 mod fsx;
+mod history;
 mod icons;
 mod loader;
 mod ops;
@@ -25,6 +27,8 @@ mod settings;
 mod tab;
 mod thumbs;
 mod view;
+#[cfg(unix)]
+mod xdnd;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
@@ -34,13 +38,33 @@ use eframe::egui;
 
 use app::{Hook, Options};
 
+/// Linux: run on X11 whenever an X server is there (which includes XWayland
+/// on Wayland desktops and WSLg), because that is the only route by which
+/// this kind of window can drag files out to other applications. `--wayland`
+/// opts back into a native Wayland window, without drag-out.
+#[cfg(unix)]
+fn choose_display_backend() {
+    let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+    if set("DISPLAY") && !std::env::args().any(|a| a == "--wayland") {
+        // SAFETY: the very first thing main does, before any thread exists.
+        unsafe {
+            std::env::remove_var("WAYLAND_DISPLAY");
+            std::env::remove_var("WAYLAND_SOCKET");
+        }
+    }
+}
+
 fn main() -> eframe::Result {
+    #[cfg(unix)]
+    choose_display_backend();
+
     let mut opts = Options::default();
     let mut bench: Option<PathBuf> = None;
     let (mut place, mut size) = (None, None);
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
+            "--wayland" => {}
             "--bench" => bench = args.next().map(PathBuf::from),
             "--dark" => opts.dark = Some(true),
             "--light" => opts.dark = Some(false),

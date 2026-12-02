@@ -36,12 +36,17 @@ Measure the lister on your own machine with `blitz --bench <folder>`.
 
 Tabs, back / forward / up with history, breadcrumb address bar (click to type a path), sidebar with known folders, drives and WSL distros (or, inside WSL, the Windows drives), sortable and resizable columns, natural name ordering, multi-selection (click, Ctrl, Shift, drag a box, keyboard), type-to-jump, live filter, recursive search on all cores, copy / cut / paste that interoperates with the system clipboard, rename, new folder / file, delete to the recycle bin or permanently, properties with folder sizes, hidden-file toggle, open terminal here, automatic refresh when the folder changes, light and dark themes following the system.
 
-- **Two views.** Details, or icons with image thumbnails (PNG, JPEG, GIF, BMP, WebP, ICO, TIFF). Ctrl + mouse wheel resizes the icons and slides between the two.
-- **Drag and drop.** Drag files by their icon or name onto a folder, a tab, a breadcrumb or a sidebar entry to move them (hold Ctrl to copy). Files dragged in from other applications are copied into the current folder. On Windows, dragging past the edge of the window continues as a normal system drag, so files can be dropped on the desktop, another explorer, an editor, a browser upload box and so on.
-- **Undo.** Ctrl+Z reverses the last rename, move, copy, new folder / file, or delete to the recycle bin (the items are restored). Undoing a copy sends the copies to the recycle bin rather than erasing them. A permanent delete cannot be undone.
+- **Two views.** Details, or icons with thumbnails. Ctrl + mouse wheel resizes the icons and slides between the two.
+- **Thumbnails.** Images (PNG, JPEG, GIF, BMP, WebP, ICO, TIFF) are decoded by Blitz itself. On Windows, videos, album art and documents use whatever the system can preview, and PDFs are rendered with the built-in PDF engine. On Linux, videos and album art need `ffmpeg` and PDFs need `pdftoppm` (poppler-utils); without them those files show an icon.
+- **Drag and drop.** Drag files by their icon or name onto a folder, a tab, a breadcrumb or a sidebar entry to move them (hold Ctrl to copy). Files dragged in from other applications are copied into the current folder. Dragging past the edge of the window continues as a normal system drag, so files can be dropped on the desktop, another file manager, an editor, a browser upload box and so on.
+- **Name clashes ask first.** When a copy, move or drop meets an existing name you choose: Replace (files are swapped, folders merged), Skip, Keep both (the new item gets a number), or Cancel. Duplicating inside one folder just makes "name - Copy".
+- **Undo and redo.** Ctrl+Z / Ctrl+Y cover rename, move, copy, new folder / file, delete to the recycle bin, and replace. The last 50 steps are remembered across restarts. Undo never overwrites: if something else has taken the old name, it stops and says so.
+- **Even "delete permanently" can be undone for a while.** Shift+Del skips the recycle bin, but the items (and any file you chose to replace) wait in a private holding folder for 10 minutes or until Blitz closes, whichever comes first; then they are erased. This only works for files on the same drive as your user profile. On other drives a permanent delete is immediate and final, and Blitz says so.
 - **Remembers how you left it.** Window size and position, sidebar width, view, icon size, column widths, sort order and the hidden-files setting are restored on the next start.
 
-File operations never overwrite: a name clash produces `name (2).ext` instead.
+### Linux notes
+
+Blitz runs as an X11 application whenever an X server is available (that includes XWayland on Wayland desktops, and WSLg), because that is the only way this kind of window can start a file drag to other applications. `blitz --wayland` gives a native Wayland window instead, without drag-out. Under WSLg, drags reach other Linux apps but not Windows apps.
 
 ## Keyboard
 
@@ -57,7 +62,7 @@ File operations never overwrite: a name clash produces `name (2).ext` instead.
 | F2 | Rename |
 | Del / Shift+Del | Recycle / delete permanently |
 | Ctrl+Shift+N | New folder |
-| Ctrl+Z | Undo the last file operation |
+| Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo the last file operation |
 | Ctrl+A | Select all |
 | Ctrl+1 / Ctrl+2 | Details view / icon view |
 | Ctrl + mouse wheel | Resize icons |
@@ -65,11 +70,22 @@ File operations never overwrite: a name clash produces `name (2).ext` instead.
 | Alt+Enter | Properties |
 | F5 | Refresh |
 | Middle-click a folder | Open in a new tab |
+| R / S / K in the name-clash dialog | Replace / skip / keep both |
 
-## Not there yet
+## Roadmap
 
-An overwrite / merge prompt, redo, thumbnails for videos and documents, and dragging files out to other applications on Linux (there, drags stay inside the window).
+Planned next, roughly in this order:
+
+1. **Everyday use.** A preview pane (Space to peek at an image, text file, PDF or video frame). Pinned folders and recent places in the sidebar. Real file-type icons and an "Open with" menu. A single running instance, with an option to make Blitz the default folder handler.
+2. **Power tools.** Open and create archives (zip, 7z, tar). Bulk rename with patterns and numbering. A split, two-pane view. Search inside files, with size / date / type filters. A folder-size column and a disk-usage map.
+3. **Bigger operations.** A transfer window with speed, time left and pause; per-file choices on a name clash (compare sizes and dates); verify after copy.
+4. **Instant search.** An index of the whole drive, kept current from the file system's change journal, so any file name is found as you type.
+5. **Reach.** Network locations (SMB, SFTP), cloud-folder sync status, a settings screen with custom shortcuts and themes, translations, installers and automatic updates.
+
+Known gaps today: drag-out needs X11 on Linux (native Wayland support depends on the windowing library), documents other than PDF only get a thumbnail on Windows when a preview handler is installed, and held deletes do not work across drives.
 
 ## Tests
 
-`cargo test` covers sorting, matching, path handling, settings, thumbnail decoding, the copy / move / delete engine, recycle-and-restore, and (on Windows) the data handed to other applications during a drag. The UI can be driven by script and checked from screenshots; see the options at the top of `src/main.rs`.
+`cargo test` covers sorting, matching, path handling, settings, the undo history file, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, the holding area, undo and redo), recycle-and-restore, and the data handed to other applications during a drag.
+
+The UI can be driven by script and checked from screenshots; see the options at the top of `src/main.rs`. `tools/xfake` is a small helper that performs a real mouse drag between two windows on an X server, used to test drag-out on Linux.

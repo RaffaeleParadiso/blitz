@@ -1,52 +1,68 @@
 //! File operations (copy, move, delete, recycle) run on a worker thread with
-//! live progress and cancellation. Nothing here ever overwrites an existing
-//! file: on a name clash the new item gets a unique name instead.
+//! live progress and cancellation.
+//!
+//! Every operation reports what it did as a list of reversible [`Atom`]s, so
+//! the history can undo and redo it. Nothing is overwritten silently: a name
+//! clash is put to the user (replace / skip / keep both), and a file that is
+//! replaced or "permanently" deleted is first moved to a holding area where
+//! undo can still reach it.
 
 use std::fs;
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::mpsc::{Receiver, channel};
+use std::sync::mpsc::{Receiver, Sender, channel};
 
 use eframe::egui::Context;
 
+/// What to do when the destination already has an item of the same name.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Clash {
+    /// Stop and ask the user (the answer arrives through [`Running::answer`]).
+    Ask,
+    /// Keep the existing item and give the new one a unique name.
+    KeepBoth,
+    /// Replace files; merge folders, replacing the files inside that clash.
+    Replace,
+    /// Leave the existing item alone and do not bring the new one over.
+    Skip,
+}
+
+/// One reversible thing an operation did.
+#[derive(Clone, PartialEq, Debug)]
+pub enum Atom {
+    /// Moved or renamed: was at `.0`, is now at `.1`.
+    Move(PathBuf, PathBuf),
+    /// A new item appeared (a copy, a new folder). Undo recycles it.
+    Create(PathBuf),
+    /// Sent to the recycle bin. Undo restores it.
+    Trash(PathBuf),
+}
+
 pub enum OpKind {
-    Copy { sources: Vec<PathBuf>, dest: PathBuf },
-    Move { sources: Vec<PathBuf>, dest: PathBuf },
+    Copy { sources: Vec<PathBuf>, dest: PathBuf, clash: Clash },
+    Move { sources: Vec<PathBuf>, dest: PathBuf, clash: Clash },
     /// Send to the recycle bin / trash.
     Trash { paths: Vec<PathBuf> },
-    /// Delete permanently.
+    /// Delete without the recycle bin. Where a holding area is available the
+    /// items wait there, so the delete can still be undone for a while.
     Delete { paths: Vec<PathBuf> },
-    /// Move each item to an exact path (how undo puts things back).
-    MoveExact { pairs: Vec<(PathBuf, PathBuf)> },
-    /// Bring items back out of the recycle bin to where they were.
-    Restore { paths: Vec<PathBuf> },
+    /// Replay recorded atoms: forwards (redo) or backwards (undo).
+    Replay { atoms: Vec<Atom>, backward: bool },
 }
 
 impl OpKind {
     pub fn title(&self) -> &'static str {
         match self {
             OpKind::Copy { .. } => "Copying",
-            OpKind::Move { .. } | OpKind::MoveExact { .. } => "Moving",
+            OpKind::Move { .. } => "Moving",
             OpKind::Trash { .. } => "Recycling",
             OpKind::Delete { .. } => "Deleting",
-            OpKind::Restore { .. } => "Restoring",
+            OpKind::Replay { backward: true, .. } => "Undoing",
+            OpKind::Replay { backward: false, .. } => "Redoing",
         }
     }
-}
-
-/// What a finished operation means for the undo history.
-#[derive(Default)]
-pub enum Note {
-    /// Not undoable (permanent delete), or nothing to record.
-    #[default]
-    Plain,
-    Copy,
-    Move,
-    Trash(Vec<PathBuf>),
-    /// This operation *is* an undo; the text says of what.
-    Undo(String),
 }
 
 #[derive(Default)]
@@ -57,12 +73,18 @@ pub struct Progress {
     pub cancel: AtomicBool,
 }
 
+#[derive(Default)]
 pub struct Finished {
     pub errors: Vec<String>,
     /// Names created in the destination folder, so the UI can select them.
     pub created: Vec<String>,
-    /// Every item that was copied or moved: where it came from, where it is now.
-    pub transfers: Vec<(PathBuf, PathBuf)>,
+    /// Everything that was done, in order, for the undo history.
+    pub atoms: Vec<Atom>,
+    /// Some atoms point into the holding area (which is emptied later).
+    pub staged: bool,
+    /// Items removed for good, beyond the reach of undo.
+    pub erased: u64,
+    pub skipped: u64,
     pub cancelled: bool,
 }
 
@@ -72,25 +94,31 @@ pub struct Running {
     pub rx: Receiver<Finished>,
     /// Folder whose listing the operation changes.
     pub affects: Option<PathBuf>,
-    pub note: Note,
+    /// The worker asks here when names clash: the clashing names.
+    pub question: Receiver<Vec<String>>,
+    /// Reply to a question; `None` cancels the whole operation.
+    pub answer: Sender<Option<Clash>>,
 }
 
-pub fn start(kind: OpKind, ctx: Context) -> Running {
+/// Starts `kind` on a worker. `holding` is a folder where replaced and
+/// deleted items may wait for a possible undo (same volume only).
+pub fn start(kind: OpKind, holding: Option<PathBuf>, ctx: Context) -> Running {
     let progress = Arc::new(Progress::default());
     let (tx, rx) = channel();
+    let (question_tx, question) = channel();
+    let (answer, answer_rx) = channel();
     let title = kind.title();
     let affects = match &kind {
         OpKind::Copy { dest, .. } | OpKind::Move { dest, .. } => Some(dest.clone()),
-        OpKind::Trash { paths } | OpKind::Delete { paths } | OpKind::Restore { paths } => {
-            paths.first().and_then(|p| p.parent()).map(Path::to_path_buf)
+        OpKind::Trash { paths } | OpKind::Delete { paths } => paths.first().and_then(|p| p.parent()).map(Path::to_path_buf),
+        OpKind::Replay { atoms, backward } => {
+            let landing = |a: &Atom| match (a, backward) {
+                (Atom::Move(from, _), true) => from.clone(),
+                (Atom::Move(_, to), false) => to.clone(),
+                (Atom::Create(p) | Atom::Trash(p), _) => p.clone(),
+            };
+            atoms.first().map(landing).and_then(|p| p.parent().map(Path::to_path_buf))
         }
-        OpKind::MoveExact { pairs } => pairs.first().and_then(|(_, to)| to.parent()).map(Path::to_path_buf),
-    };
-    let note = match &kind {
-        OpKind::Copy { .. } => Note::Copy,
-        OpKind::Move { .. } => Note::Move,
-        OpKind::Trash { paths } => Note::Trash(paths.clone()),
-        _ => Note::Plain,
     };
     let p = progress.clone();
     std::thread::Builder::new()
@@ -99,27 +127,31 @@ pub fn start(kind: OpKind, ctx: Context) -> Running {
             let mut w = Worker {
                 p,
                 ctx: ctx.clone(),
-                errors: Vec::new(),
-                created: Vec::new(),
-                transfers: Vec::new(),
+                holding,
+                out: Finished::default(),
                 buf: Vec::new(),
+                question: question_tx,
+                answer: answer_rx,
+                stage_seq: 0,
             };
             w.run(kind);
-            let cancelled = w.cancelled();
-            let _ = tx.send(Finished { errors: w.errors, created: w.created, transfers: w.transfers, cancelled });
+            w.out.cancelled = w.cancelled();
+            let _ = tx.send(w.out);
             ctx.request_repaint();
         })
         .expect("spawn file operation thread");
-    Running { title, progress, rx, affects, note }
+    Running { title, progress, rx, affects, question, answer }
 }
 
 struct Worker {
     p: Arc<Progress>,
     ctx: Context,
-    errors: Vec<String>,
-    created: Vec<String>,
-    transfers: Vec<(PathBuf, PathBuf)>,
+    holding: Option<PathBuf>,
+    out: Finished,
     buf: Vec<u8>,
+    question: Sender<Vec<String>>,
+    answer: Receiver<Option<Clash>>,
+    stage_seq: u32,
 }
 
 impl Worker {
@@ -128,80 +160,273 @@ impl Worker {
     }
 
     fn fail(&mut self, path: &Path, e: impl std::fmt::Display) {
-        if self.errors.len() < 50 {
-            self.errors.push(format!("{}: {e}", path.display()));
+        if self.out.errors.len() < 50 {
+            self.out.errors.push(format!("{}: {e}", path.display()));
         }
+    }
+
+    fn tick(&self) {
+        self.p.done_items.fetch_add(1, Ordering::Relaxed);
+        self.ctx.request_repaint();
     }
 
     fn run(&mut self, kind: OpKind) {
         match kind {
-            OpKind::Copy { sources, dest } => {
+            OpKind::Copy { sources, dest, clash } => {
+                let Some(clash) = self.settle(&sources, &dest, clash) else { return };
                 self.p.total_bytes.store(total_size(&sources, &self.p.cancel), Ordering::Relaxed);
                 for src in sources {
                     if self.cancelled() {
                         break;
                     }
-                    self.transfer(&src, &dest, false);
+                    self.transfer(&src, &dest, false, clash, true);
+                    self.tick();
                 }
             }
-            OpKind::Move { sources, dest } => {
+            OpKind::Move { sources, dest, clash } => {
+                let Some(clash) = self.settle(&sources, &dest, clash) else { return };
                 for src in sources {
                     if self.cancelled() {
                         break;
                     }
-                    self.transfer(&src, &dest, true);
+                    self.transfer(&src, &dest, true, clash, true);
+                    self.tick();
                 }
             }
-            OpKind::Trash { paths } => {
-                if let Err(e) = trash::delete_all(&paths) {
-                    self.errors.push(format!("Could not move to the recycle bin: {e}"));
+            OpKind::Trash { paths } => match trash::delete_all(&paths) {
+                Ok(()) => {
+                    self.p.done_items.store(paths.len() as u64, Ordering::Relaxed);
+                    self.out.atoms.extend(paths.into_iter().map(Atom::Trash));
                 }
-            }
+                Err(e) => self.out.errors.push(format!("Could not move to the recycle bin: {e}")),
+            },
             OpKind::Delete { paths } => {
                 for p in paths {
                     if self.cancelled() {
                         break;
                     }
-                    let res = match fs::symlink_metadata(&p) {
-                        Ok(md) if md.is_dir() => fs::remove_dir_all(&p),
-                        Ok(_) => fs::remove_file(&p),
-                        Err(e) => Err(e),
-                    };
-                    if let Err(e) = res {
-                        self.fail(&p, e);
-                    }
-                    self.p.done_items.fetch_add(1, Ordering::Relaxed);
-                    self.ctx.request_repaint();
-                }
-            }
-            OpKind::MoveExact { pairs } => {
-                for (from, to) in pairs {
-                    if self.cancelled() {
-                        break;
-                    }
-                    if exists(&to) {
-                        self.fail(&to, "something with this name is already there");
-                        continue;
-                    }
-                    match self.move_path(&from, &to) {
-                        Ok(()) => {
-                            if let Some(n) = to.file_name() {
-                                self.created.push(n.to_string_lossy().into_owned());
-                            }
+                    if !self.stage_away(&p) {
+                        match erase(&p) {
+                            Ok(()) => self.out.erased += 1,
+                            Err(e) => self.fail(&p, e),
                         }
-                        Err(e) => self.fail(&from, e),
                     }
-                    self.p.done_items.fetch_add(1, Ordering::Relaxed);
-                    self.ctx.request_repaint();
+                    self.tick();
                 }
             }
-            OpKind::Restore { paths } => match restore_from_trash(&paths) {
-                Ok(restored) => {
-                    self.p.done_items.store(restored.len() as u64, Ordering::Relaxed);
-                    self.created.extend(restored);
+            OpKind::Replay { atoms, backward } => self.replay(atoms, backward),
+        }
+    }
+
+    /// Resolves `Clash::Ask` by looking for clashes up front and, if there
+    /// are any, asking once for all of them. `None` means "cancel".
+    fn settle(&mut self, sources: &[PathBuf], dest: &Path, clash: Clash) -> Option<Clash> {
+        if clash != Clash::Ask {
+            return Some(clash);
+        }
+        let clashing: Vec<String> = sources
+            .iter()
+            .filter(|s| s.parent() != Some(dest))
+            .filter_map(|s| s.file_name())
+            .filter(|name| exists(&dest.join(name)))
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        if clashing.is_empty() {
+            return Some(Clash::KeepBoth);
+        }
+        let _ = self.question.send(clashing);
+        self.ctx.request_repaint();
+        match self.answer.recv() {
+            Ok(Some(choice)) if choice != Clash::Ask => Some(choice),
+            _ => {
+                self.p.cancel.store(true, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// Copies or moves one item into `dest_dir`. `top` marks the items the
+    /// user picked (as opposed to children met while merging folders).
+    fn transfer(&mut self, src: &Path, dest_dir: &Path, is_move: bool, clash: Clash, top: bool) {
+        let Some(name) = src.file_name() else { return };
+        if dest_dir.starts_with(src) {
+            self.fail(src, "the destination is inside the source folder");
+            return;
+        }
+        let same_dir = src.parent() == Some(dest_dir);
+        if is_move && same_dir {
+            return; // moving something onto itself is a no-op
+        }
+        let direct = dest_dir.join(name);
+        let name = name.to_string_lossy();
+        let target = if same_dir {
+            unique_name(dest_dir, &name, true) // duplicate in place: "name - Copy"
+        } else if !exists(&direct) {
+            direct
+        } else {
+            match clash {
+                Clash::Skip => {
+                    self.out.skipped += 1;
+                    return;
                 }
-                Err(e) => self.errors.push(e),
-            },
+                Clash::Replace => {
+                    let (src_dir, dst_dir) = (is_real_dir(src), is_real_dir(&direct));
+                    if src_dir && dst_dir {
+                        self.merge(src, &direct, is_move, top);
+                        return;
+                    }
+                    if src_dir != dst_dir {
+                        // A file cannot replace a folder or the other way round.
+                        unique_name(dest_dir, &name, false)
+                    } else {
+                        // Set the old file aside for undo; failing that, it is gone.
+                        if !self.stage_away(&direct) {
+                            if let Err(e) = erase(&direct) {
+                                self.fail(&direct, e);
+                                return;
+                            }
+                            self.out.erased += 1;
+                        }
+                        direct
+                    }
+                }
+                Clash::KeepBoth | Clash::Ask => unique_name(dest_dir, &name, false),
+            }
+        };
+        let result = if is_move { self.move_path(src, &target) } else { self.copy_tree(src, &target) };
+        match result {
+            Ok(()) => {
+                if top {
+                    if let Some(n) = target.file_name() {
+                        self.out.created.push(n.to_string_lossy().into_owned());
+                    }
+                }
+                self.out.atoms.push(if is_move { Atom::Move(src.to_path_buf(), target) } else { Atom::Create(target) });
+            }
+            Err(e) => self.fail(src, e),
+        }
+    }
+
+    /// Brings the contents of folder `src` into the existing folder `dst`.
+    fn merge(&mut self, src: &Path, dst: &Path, is_move: bool, top: bool) {
+        let children: Vec<PathBuf> = match fs::read_dir(src) {
+            Ok(rd) => rd.flatten().map(|e| e.path()).collect(),
+            Err(e) => return self.fail(src, e),
+        };
+        for child in children {
+            if self.cancelled() {
+                return;
+            }
+            self.transfer(&child, dst, is_move, Clash::Replace, false);
+        }
+        if is_move {
+            let _ = fs::remove_dir(src); // only succeeds once it is empty
+        }
+        if top {
+            if let Some(n) = dst.file_name() {
+                self.out.created.push(n.to_string_lossy().into_owned());
+            }
+        }
+    }
+
+    /// Moves `path` into the holding area so that undo can bring it back.
+    /// False if there is no holding area or it is on another volume.
+    fn stage_away(&mut self, path: &Path) -> bool {
+        let (Some(root), Some(name)) = (&self.holding, path.file_name()) else { return false };
+        self.stage_seq += 1;
+        let slot = root.join(format!("{}-{}", self.stage_seq, unique_stamp()));
+        if fs::create_dir_all(&slot).is_err() {
+            return false;
+        }
+        let target = slot.join(name);
+        if fs::rename(path, &target).is_err() {
+            let _ = fs::remove_dir(&slot);
+            return false;
+        }
+        self.out.atoms.push(Atom::Move(path.to_path_buf(), target));
+        self.out.staged = true;
+        true
+    }
+
+    /// Runs recorded atoms again (redo) or reverses them, last first (undo).
+    fn replay(&mut self, atoms: Vec<Atom>, backward: bool) {
+        enum Act {
+            Move(PathBuf, PathBuf),
+            Recycle(PathBuf),
+            Restore(PathBuf),
+        }
+        let acts: Vec<Act> = if backward {
+            atoms
+                .into_iter()
+                .rev()
+                .map(|a| match a {
+                    Atom::Move(was, now) => Act::Move(now, was),
+                    Atom::Create(p) => Act::Recycle(p),
+                    Atom::Trash(p) => Act::Restore(p),
+                })
+                .collect()
+        } else {
+            atoms
+                .into_iter()
+                .map(|a| match a {
+                    Atom::Move(from, to) => Act::Move(from, to),
+                    Atom::Create(p) => Act::Restore(p),
+                    Atom::Trash(p) => Act::Recycle(p),
+                })
+                .collect()
+        };
+
+        // Recycle-bin work is done in batches of neighbouring atoms.
+        let mut i = 0;
+        while i < acts.len() && !self.cancelled() {
+            match &acts[i] {
+                Act::Move(from, to) => {
+                    if exists(to) {
+                        self.fail(to, "something with this name is already there");
+                    } else {
+                        if let Some(parent) = to.parent() {
+                            let _ = fs::create_dir_all(parent);
+                        }
+                        match self.move_path(from, to) {
+                            Ok(()) => {
+                                if let Some(n) = to.file_name() {
+                                    self.out.created.push(n.to_string_lossy().into_owned());
+                                }
+                            }
+                            Err(e) => self.fail(from, e),
+                        }
+                    }
+                    self.tick();
+                    i += 1;
+                }
+                Act::Recycle(_) => {
+                    let mut batch = Vec::new();
+                    while let Some(Act::Recycle(p)) = acts.get(i) {
+                        batch.push(p.clone());
+                        i += 1;
+                    }
+                    match trash::delete_all(&batch) {
+                        Ok(()) => {
+                            self.p.done_items.fetch_add(batch.len() as u64, Ordering::Relaxed);
+                        }
+                        Err(e) => self.out.errors.push(format!("Could not move to the recycle bin: {e}")),
+                    }
+                }
+                Act::Restore(_) => {
+                    let mut batch = Vec::new();
+                    while let Some(Act::Restore(p)) = acts.get(i) {
+                        batch.push(p.clone());
+                        i += 1;
+                    }
+                    match restore_from_trash(&batch) {
+                        Ok(names) => {
+                            self.p.done_items.fetch_add(names.len() as u64, Ordering::Relaxed);
+                            self.out.created.extend(names);
+                        }
+                        Err(e) => self.out.errors.push(e),
+                    }
+                }
+            }
         }
     }
 
@@ -216,33 +441,7 @@ impl Worker {
         if self.cancelled() {
             return Ok(());
         }
-        if fs::symlink_metadata(src)?.is_dir() { fs::remove_dir_all(src) } else { fs::remove_file(src) }
-    }
-
-    /// Copies or moves one top-level item into `dest_dir`.
-    fn transfer(&mut self, src: &Path, dest_dir: &Path, is_move: bool) {
-        let Some(name) = src.file_name() else { return };
-        if dest_dir.starts_with(src) {
-            self.fail(src, "the destination is inside the source folder");
-            return;
-        }
-        let same_dir = src.parent() == Some(dest_dir);
-        if is_move && same_dir {
-            return; // moving something onto itself is a no-op
-        }
-        let target = unique_name(dest_dir, &name.to_string_lossy(), same_dir);
-        let result = if is_move { self.move_path(src, &target) } else { self.copy_tree(src, &target) };
-        match result {
-            Ok(()) => {
-                if let Some(n) = target.file_name() {
-                    self.created.push(n.to_string_lossy().into_owned());
-                }
-                self.transfers.push((src.to_path_buf(), target));
-            }
-            Err(e) => self.fail(src, e),
-        }
-        self.p.done_items.fetch_add(1, Ordering::Relaxed);
-        self.ctx.request_repaint();
+        erase(src)
     }
 
     fn copy_tree(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
@@ -305,6 +504,20 @@ impl Worker {
         }
         Ok(())
     }
+}
+
+/// Removes a file or a whole folder for good.
+pub fn erase(path: &Path) -> io::Result<()> {
+    if is_real_dir(path) { fs::remove_dir_all(path) } else { fs::remove_file(path) }
+}
+
+/// A directory, not a link to one (links are removed as files, never followed).
+fn is_real_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+fn unique_stamp() -> u128 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)
 }
 
 #[cfg(unix)]
@@ -411,7 +624,23 @@ mod tests {
     }
 
     fn run(kind: OpKind) -> Finished {
-        start(kind, Context::default()).rx.recv().unwrap()
+        start(kind, None, Context::default()).rx.recv().unwrap()
+    }
+
+    fn run_held(kind: OpKind, holding: &Path) -> Finished {
+        start(kind, Some(holding.to_path_buf()), Context::default()).rx.recv().unwrap()
+    }
+
+    fn copy(sources: Vec<PathBuf>, dest: &Path, clash: Clash) -> OpKind {
+        OpKind::Copy { sources, dest: dest.to_path_buf(), clash }
+    }
+
+    fn mv(sources: Vec<PathBuf>, dest: &Path, clash: Clash) -> OpKind {
+        OpKind::Move { sources, dest: dest.to_path_buf(), clash }
+    }
+
+    fn text(p: &Path) -> String {
+        fs::read_to_string(p).unwrap()
     }
 
     #[test]
@@ -436,57 +665,173 @@ mod tests {
         fs::write(src.join("one.txt"), b"one").unwrap();
 
         // Copy a folder and a file.
-        let r = run(OpKind::Copy { sources: vec![src.join("tree"), src.join("one.txt")], dest: dst.clone() });
+        let r = run(copy(vec![src.join("tree"), src.join("one.txt")], &dst, Clash::KeepBoth));
         assert!(r.errors.is_empty(), "{:?}", r.errors);
         assert_eq!(r.created, ["tree", "one.txt"]);
+        assert_eq!(r.atoms, [Atom::Create(dst.join("tree")), Atom::Create(dst.join("one.txt"))]);
         assert_eq!(fs::read(dst.join("tree/deep/f.bin")).unwrap().len(), 5000);
 
-        // Copying again never overwrites.
-        let r = run(OpKind::Copy { sources: vec![src.join("one.txt")], dest: dst.clone() });
+        // "Keep both" never overwrites.
+        let r = run(copy(vec![src.join("one.txt")], &dst, Clash::KeepBoth));
         assert_eq!(r.created, ["one (2).txt"]);
-        assert_eq!(fs::read(dst.join("one.txt")).unwrap(), b"one");
+        assert_eq!(text(&dst.join("one.txt")), "one");
 
         // Duplicate in place.
-        let r = run(OpKind::Copy { sources: vec![src.join("one.txt")], dest: src.clone() });
+        let r = run(copy(vec![src.join("one.txt")], &src, Clash::Replace));
         assert_eq!(r.created, ["one - Copy.txt"]);
 
         // Move.
-        let r = run(OpKind::Move { sources: vec![src.join("one - Copy.txt")], dest: dst.clone() });
+        let r = run(mv(vec![src.join("one - Copy.txt")], &dst, Clash::KeepBoth));
         assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.atoms, [Atom::Move(src.join("one - Copy.txt"), dst.join("one - Copy.txt"))]);
         assert!(!src.join("one - Copy.txt").exists() && dst.join("one - Copy.txt").exists());
 
         // A folder cannot be copied into itself.
-        let r = run(OpKind::Copy { sources: vec![src.clone()], dest: src.join("tree") });
+        let r = run(copy(vec![src.clone()], &src.join("tree"), Clash::KeepBoth));
         assert_eq!(r.errors.len(), 1);
 
-        // Moving back to an exact path (undo), which refuses to overwrite.
-        let r = run(OpKind::MoveExact { pairs: vec![(dst.join("one - Copy.txt"), src.join("back.txt"))] });
-        assert!(r.errors.is_empty(), "{:?}", r.errors);
-        assert!(src.join("back.txt").exists() && !dst.join("one - Copy.txt").exists());
-        let r = run(OpKind::MoveExact { pairs: vec![(src.join("back.txt"), src.join("one.txt"))] });
-        assert_eq!(r.errors.len(), 1);
-        assert!(src.join("back.txt").exists());
-
-        // Permanent delete.
+        // Delete with no holding area really erases.
         let r = run(OpKind::Delete { paths: vec![dst.join("tree"), dst.join("one.txt")] });
         assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!((r.erased, r.atoms.len()), (2, 0));
         assert!(!dst.join("tree").exists() && !dst.join("one.txt").exists());
 
         fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
-    fn transfers_are_reported() {
-        let d = scratch("report");
-        fs::create_dir_all(d.join("to")).unwrap();
-        fs::write(d.join("a.txt"), b"a").unwrap();
-        let r = run(OpKind::Move { sources: vec![d.join("a.txt")], dest: d.join("to") });
-        assert_eq!(r.transfers, [(d.join("a.txt"), d.join("to").join("a.txt"))]);
+    fn skip_and_replace() {
+        let d = scratch("clash");
+        let (src, dst, hold) = (d.join("src"), d.join("dst"), d.join("hold"));
+        for dir in [&src, &dst, &hold] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        fs::write(src.join("a.txt"), "new a").unwrap();
+        fs::write(src.join("b.txt"), "new b").unwrap();
+        fs::write(dst.join("a.txt"), "old a").unwrap();
+
+        // Skip leaves the existing file and still brings the rest.
+        let r = run(copy(vec![src.join("a.txt"), src.join("b.txt")], &dst, Clash::Skip));
+        assert_eq!((r.skipped, r.created.as_slice()), (1, ["b.txt".to_string()].as_slice()));
+        assert_eq!(text(&dst.join("a.txt")), "old a");
+
+        // Replace swaps the file, and undo puts the old one back.
+        let r = run_held(copy(vec![src.join("a.txt")], &dst, Clash::Replace), &hold);
+        assert!(r.errors.is_empty() && r.staged, "{:?}", r.errors);
+        assert_eq!(text(&dst.join("a.txt")), "new a");
+        let undo = run(OpKind::Replay { atoms: r.atoms.clone(), backward: true });
+        if undo.errors.is_empty() {
+            assert_eq!(text(&dst.join("a.txt")), "old a");
+        }
+
+        // Without a holding area the replaced file is counted as erased.
+        fs::write(dst.join("b.txt"), "old b").unwrap();
+        let r = run(mv(vec![src.join("b.txt")], &dst, Clash::Replace));
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!((r.erased, text(&dst.join("b.txt")).as_str()), (1, "new b"));
+        assert!(!src.join("b.txt").exists());
         fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]
-    fn recycle_and_restore() {
+    fn replace_merges_folders() {
+        let d = scratch("merge");
+        let (src, dst) = (d.join("src/album"), d.join("dst/album"));
+        fs::create_dir_all(src.join("sub")).unwrap();
+        fs::create_dir_all(dst.join("sub")).unwrap();
+        fs::write(src.join("same.txt"), "new").unwrap();
+        fs::write(src.join("only-src.txt"), "s").unwrap();
+        fs::write(src.join("sub/deep.txt"), "new deep").unwrap();
+        fs::write(dst.join("same.txt"), "old").unwrap();
+        fs::write(dst.join("only-dst.txt"), "d").unwrap();
+        fs::write(dst.join("sub/deep.txt"), "old deep").unwrap();
+
+        let r = run(mv(vec![src.clone()], &d.join("dst"), Clash::Replace));
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.created, ["album"]);
+        assert_eq!(text(&dst.join("same.txt")), "new");
+        assert_eq!(text(&dst.join("sub/deep.txt")), "new deep");
+        assert!(dst.join("only-src.txt").exists() && dst.join("only-dst.txt").exists());
+        assert!(!src.exists(), "the emptied source folder is removed");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn asking_waits_for_an_answer() {
+        let d = scratch("ask");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        fs::create_dir_all(&src).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        fs::write(src.join("a.txt"), "new").unwrap();
+        fs::write(dst.join("a.txt"), "old").unwrap();
+
+        // Answered "skip".
+        let op = start(copy(vec![src.join("a.txt")], &dst, Clash::Ask), None, Context::default());
+        assert_eq!(op.question.recv().unwrap(), ["a.txt"]);
+        op.answer.send(Some(Clash::Skip)).unwrap();
+        assert_eq!(op.rx.recv().unwrap().skipped, 1);
+
+        // Dismissed: nothing happens.
+        let op = start(copy(vec![src.join("a.txt")], &dst, Clash::Ask), None, Context::default());
+        op.question.recv().unwrap();
+        op.answer.send(None).unwrap();
+        let r = op.rx.recv().unwrap();
+        assert!(r.cancelled && r.atoms.is_empty());
+        assert_eq!(text(&dst.join("a.txt")), "old");
+
+        // No clash, no question.
+        fs::write(src.join("fresh.txt"), "x").unwrap();
+        let op = start(copy(vec![src.join("fresh.txt")], &dst, Clash::Ask), None, Context::default());
+        assert_eq!(op.rx.recv().unwrap().created, ["fresh.txt"]);
+        assert!(op.question.try_recv().is_err());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn delete_can_be_held_for_undo() {
+        let d = scratch("hold");
+        let hold = d.join("hold");
+        fs::create_dir_all(d.join("folder")).unwrap();
+        fs::write(d.join("folder/inner.txt"), "in").unwrap();
+        fs::write(d.join("f.txt"), "f").unwrap();
+
+        let r = run_held(OpKind::Delete { paths: vec![d.join("folder"), d.join("f.txt")] }, &hold);
+        assert!(r.errors.is_empty() && r.staged, "{:?}", r.errors);
+        assert_eq!((r.erased, r.atoms.len()), (0, 2));
+        assert!(!d.join("folder").exists() && !d.join("f.txt").exists());
+
+        // Undo brings both back; redo removes them again.
+        let undo = run(OpKind::Replay { atoms: r.atoms.clone(), backward: true });
+        assert!(undo.errors.is_empty(), "{:?}", undo.errors);
+        assert_eq!(text(&d.join("folder/inner.txt")), "in");
+        assert_eq!(text(&d.join("f.txt")), "f");
+        let redo = run(OpKind::Replay { atoms: r.atoms, backward: false });
+        assert!(redo.errors.is_empty(), "{:?}", redo.errors);
+        assert!(!d.join("folder").exists() && !d.join("f.txt").exists());
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn undo_and_redo_a_move() {
+        let d = scratch("replay");
+        fs::create_dir_all(d.join("to")).unwrap();
+        fs::write(d.join("a.txt"), b"a").unwrap();
+        let r = run(mv(vec![d.join("a.txt")], &d.join("to"), Clash::KeepBoth));
+        let undo = run(OpKind::Replay { atoms: r.atoms.clone(), backward: true });
+        assert!(undo.errors.is_empty() && d.join("a.txt").exists() && !d.join("to/a.txt").exists());
+        let redo = run(OpKind::Replay { atoms: r.atoms.clone(), backward: false });
+        assert!(redo.errors.is_empty() && !d.join("a.txt").exists() && d.join("to/a.txt").exists());
+
+        // Undo refuses to overwrite something that has since taken the old name.
+        fs::write(d.join("a.txt"), b"squatter").unwrap();
+        let undo = run(OpKind::Replay { atoms: r.atoms, backward: true });
+        assert_eq!(undo.errors.len(), 1);
+        assert_eq!(text(&d.join("a.txt")), "squatter");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn recycle_restore_recycle() {
         let d = scratch("bin");
         let file = d.join("recycle-me.txt");
         fs::write(&file, b"precious").unwrap();
@@ -497,8 +842,17 @@ mod tests {
             return;
         }
         assert!(!file.exists());
-        let r = run(OpKind::Restore { paths: vec![file.clone()] });
-        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(r.atoms, [Atom::Trash(file.clone())]);
+        let undo = run(OpKind::Replay { atoms: r.atoms.clone(), backward: true });
+        assert!(undo.errors.is_empty(), "{:?}", undo.errors);
+        assert_eq!(fs::read(&file).unwrap(), b"precious");
+
+        // Undoing a copy recycles it, and redo brings it back out of the bin.
+        let made = vec![Atom::Create(file.clone())];
+        let undo = run(OpKind::Replay { atoms: made.clone(), backward: true });
+        assert!(undo.errors.is_empty() && !file.exists(), "{:?}", undo.errors);
+        let redo = run(OpKind::Replay { atoms: made, backward: false });
+        assert!(redo.errors.is_empty(), "{:?}", redo.errors);
         assert_eq!(fs::read(&file).unwrap(), b"precious");
         fs::remove_dir_all(&d).unwrap();
     }

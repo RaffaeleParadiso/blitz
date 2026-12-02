@@ -15,7 +15,8 @@ use crate::fsx::{self, NEED_WIDE_FONTS, SortKey};
 use crate::settings::{self, Settings, ViewMode};
 use crate::thumbs::Thumbs;
 use crate::loader::{self, SizeJob};
-use crate::ops::{self, Note, OpKind};
+use crate::history::{self, Step};
+use crate::ops::{self, Atom, Clash, OpKind};
 use crate::platform::{self, Place, SidebarMsg};
 use crate::tab::{DirCache, Tab};
 use crate::{fonts, view};
@@ -125,34 +126,33 @@ pub enum Action {
     CancelOp(usize),
     SetView(ViewMode),
     Undo,
+    Redo,
+    /// The answer to "these names already exist"; `None` cancels the operation.
+    AnswerClash(Option<Clash>),
     /// Files dragged inside the window were dropped on a folder.
     DropInto { sources: Vec<PathBuf>, dest: PathBuf, copy: bool },
     /// A drag left the window: hand the files to the operating system.
     DragOut(Vec<PathBuf>),
 }
 
-/// One step of the undo history.
-pub enum UndoItem {
-    /// Items that were moved or renamed: (where each is now, where it was).
-    Moved { pairs: Vec<(PathBuf, PathBuf)>, rename: bool },
-    /// Copies or newly created items; undoing sends them to the recycle bin.
-    Created { paths: Vec<PathBuf>, copy: bool },
-    /// Items sent to the recycle bin; undoing restores them.
-    Trashed(Vec<PathBuf>),
+/// A running file operation plus what to do with the history when it ends.
+pub struct Job {
+    id: u64,
+    pub run: ops::Running,
+    record: Record,
 }
 
-impl UndoItem {
-    pub fn label(&self) -> String {
-        let count = |n: usize| if n == 1 { "1 item".to_string() } else { format!("{n} items") };
-        match self {
-            UndoItem::Moved { rename: true, .. } => "rename".to_string(),
-            UndoItem::Moved { pairs, .. } => format!("move of {}", count(pairs.len())),
-            UndoItem::Created { paths, copy: true } => format!("copy of {}", count(paths.len())),
-            UndoItem::Created { .. } => "new item".to_string(),
-            UndoItem::Trashed(paths) => format!("delete of {}", count(paths.len())),
-        }
-    }
+enum Record {
+    /// A fresh operation: remember it as "<what> of N items".
+    New(&'static str),
+    /// Undoing this step; when it works, the step becomes redoable.
+    Undo(Step),
+    /// Redoing this step; when it works, the step becomes undoable again.
+    Redo(Step),
 }
+
+/// How long a permanent delete (or a replaced file) can still be undone.
+const HOLD_FOR: Duration = Duration::from_secs(10 * 60);
 
 /// Files being dragged with the mouse inside the window.
 pub struct DragState {
@@ -180,6 +180,8 @@ pub enum Dialog {
     ConfirmDelete(Vec<PathBuf>),
     Properties(Props),
     Errors { title: String, lines: Vec<String> },
+    /// A copy or move met existing names and is waiting for a decision.
+    Clash { job: u64, names: Vec<String>, moving: bool },
 }
 
 pub struct Toast {
@@ -273,7 +275,8 @@ pub struct App {
     /// Paths marked by Cut (drawn faded; pasting them moves instead of copies).
     pub cut: HashSet<PathBuf>,
 
-    pub ops: Vec<ops::Running>,
+    pub ops: Vec<Job>,
+    next_job_id: u64,
     pub toast: Option<Toast>,
     notes_tx: Sender<String>,
     notes_rx: Receiver<String>,
@@ -294,7 +297,10 @@ pub struct App {
     pub page_rows: usize,
     /// Tiles per row in the icon view (1 in the details view).
     pub grid_cols: usize,
-    undo: Vec<UndoItem>,
+    undo: Vec<Step>,
+    redo: Vec<Step>,
+    /// Where replaced and permanently deleted items wait for a possible undo.
+    holding: Option<PathBuf>,
     pub selftest: bool,
     persist: bool,
 
@@ -347,6 +353,9 @@ impl App {
         let persist = opts.persist || !(selftest || opts.fresh);
         let saved = if persist { cc.storage.and_then(|s| s.get_string(settings::STORAGE_KEY)) } else { None };
         let prefs = saved.map(|text| Settings::parse(&text)).unwrap_or_default();
+        let past = if persist { cc.storage.and_then(|s| s.get_string(history::STORAGE_KEY)) } else { None };
+        let (undo, redo) = past.map(|text| history::parse(&text)).unwrap_or_default();
+        let holding = prepare_holding(selftest || opts.fresh);
 
         let mut cache = DirCache::default();
         let start = opts.start.unwrap_or_else(platform::home_dir);
@@ -366,6 +375,7 @@ impl App {
             os_clip_ok: false,
             cut: HashSet::new(),
             ops: Vec::new(),
+            next_job_id: 1,
             toast: None,
             notes_tx,
             notes_rx,
@@ -382,7 +392,9 @@ impl App {
             last_drag_out: None,
             page_rows: 20,
             grid_cols: 1,
-            undo: Vec::new(),
+            undo,
+            redo,
+            holding,
             selftest,
             persist,
             watch_tx,
@@ -417,13 +429,68 @@ impl App {
 
     /// What Ctrl+Z would undo, for the menu.
     pub fn undo_label(&self) -> Option<String> {
-        self.undo.last().map(UndoItem::label)
+        self.undo.last().map(|s| s.label.clone())
     }
 
-    fn remember(&mut self, item: UndoItem) {
-        self.undo.push(item);
-        if self.undo.len() > 50 {
-            self.undo.remove(0);
+    /// What Ctrl+Y would redo.
+    pub fn redo_label(&self) -> Option<String> {
+        self.redo.last().map(|s| s.label.clone())
+    }
+
+    /// Records a new step. Doing something new ends the redo branch.
+    fn remember(&mut self, step: Step) {
+        self.undo.push(step);
+        while self.undo.len() > history::MAX_STEPS {
+            let old = self.undo.remove(0);
+            self.discard(old);
+        }
+        for old in std::mem::take(&mut self.redo) {
+            self.discard(old);
+        }
+    }
+
+    /// Lets go of a step for good, erasing whatever it kept in the holding area.
+    fn discard(&mut self, step: Step) {
+        let Some(holding) = &self.holding else { return };
+        let held = step.held(holding);
+        if held.is_empty() {
+            return;
+        }
+        std::thread::spawn(move || {
+            for path in held {
+                let _ = ops::erase(&path);
+                if let Some(slot) = path.parent() {
+                    let _ = std::fs::remove_dir(slot);
+                }
+            }
+        });
+    }
+
+    /// Held items are only kept for a while: after that the delete is final.
+    fn expire_held(&mut self, ctx: &Context) {
+        let mut next: Option<Duration> = None;
+        for stack in [0, 1] {
+            let steps = if stack == 0 { &mut self.undo } else { &mut self.redo };
+            let mut expired = Vec::new();
+            let mut i = 0;
+            while i < steps.len() {
+                let age = steps[i].at.elapsed();
+                if steps[i].staged && age >= HOLD_FOR {
+                    expired.push(steps.remove(i));
+                } else {
+                    if steps[i].staged {
+                        let left = HOLD_FOR - age;
+                        next = Some(next.map_or(left, |n| n.min(left)));
+                    }
+                    i += 1;
+                }
+            }
+            for step in expired {
+                self.discard(step);
+            }
+        }
+        if let Some(left) = next {
+            ctx.request_repaint_after(left + Duration::from_millis(50));
         }
     }
 
@@ -476,13 +543,24 @@ impl App {
         }
         self.thumbs.poll();
 
+        // An operation that met existing names is waiting for a decision.
+        if self.dialog.is_none() {
+            let waiting = self.ops.iter().find_map(|job| {
+                let names = job.run.question.try_recv().ok()?;
+                Some(Dialog::Clash { job: job.id, names, moving: job.run.title == "Moving" })
+            });
+            if waiting.is_some() {
+                self.dialog = waiting;
+            }
+        }
+
         // Finished file operations.
         let mut i = 0;
         while i < self.ops.len() {
-            match self.ops[i].rx.try_recv() {
+            match self.ops[i].run.rx.try_recv() {
                 Ok(done) => {
-                    let op = self.ops.remove(i);
-                    self.op_finished(op, done, ctx);
+                    let job = self.ops.remove(i);
+                    self.op_finished(job, done, ctx);
                 }
                 Err(TryRecvError::Empty) => i += 1,
                 Err(TryRecvError::Disconnected) => {
@@ -493,6 +571,7 @@ impl App {
         if !self.ops.is_empty() {
             ctx.request_repaint_after(Duration::from_millis(100));
         }
+        self.expire_held(ctx);
 
         // Keep the folder watcher pointed at the active tab.
         let want = Some(self.tab().path.clone()).filter(|p| !p.as_os_str().is_empty());
@@ -539,40 +618,57 @@ impl App {
         }
     }
 
-    fn op_finished(&mut self, op: ops::Running, done: ops::Finished, ctx: &Context) {
+    fn op_finished(&mut self, job: Job, done: ops::Finished, ctx: &Context) {
+        let op = job.run;
         let n = op.progress.done_items.load(Ordering::Relaxed);
         let clean = done.errors.is_empty();
+        let items = |n: u64| format!("{} item{}", fsx::fmt_count(n), if n == 1 { "" } else { "s" });
 
-        // Record what happened so Ctrl+Z can reverse it.
-        let mut undone = None;
-        match op.note {
-            Note::Copy if !done.transfers.is_empty() => {
-                let paths = done.transfers.iter().map(|(_, now)| now.clone()).collect();
-                self.remember(UndoItem::Created { paths, copy: true });
+        // Keep the history in step with what actually happened.
+        let mut message = None;
+        match job.record {
+            Record::New(what) => {
+                if !done.atoms.is_empty() {
+                    // Count what the user acted on, not the bookkeeping moves behind a replace.
+                    let acted = if done.created.is_empty() { done.atoms.len() } else { done.created.len() };
+                    self.remember(Step::new(format!("{what} of {}", history::count(acted)), done.atoms.clone(), done.staged));
+                }
+                message = match op.title {
+                    "Copying" if n > 0 => Some(format!("Copied {}", items(done.created.len() as u64))),
+                    "Moving" if n > 0 => Some(format!("Moved {}", items(done.created.len() as u64))),
+                    "Deleting" if done.erased > 0 => Some(format!("Deleted {} for good (this drive has no undo)", items(done.erased))),
+                    "Deleting" if n > 0 => Some(format!("Deleted {}  ·  Ctrl+Z can still undo this for 10 minutes", items(n))),
+                    _ => None,
+                };
+                if done.skipped > 0 {
+                    let skipped = format!("skipped {}", items(done.skipped));
+                    message = Some(message.map_or(skipped.clone(), |m| format!("{m}, {skipped}")));
+                }
             }
-            Note::Move if !done.transfers.is_empty() => {
-                let pairs = done.transfers.iter().map(|(was, now)| (now.clone(), was.clone())).collect();
-                self.remember(UndoItem::Moved { pairs, rename: false });
+            Record::Undo(step) => {
+                if clean && !done.cancelled {
+                    message = Some(format!("Undid {}", step.label));
+                    self.redo.push(step);
+                } else {
+                    self.discard(step);
+                }
             }
-            Note::Trash(paths) if clean => self.remember(UndoItem::Trashed(paths)),
-            Note::Undo(label) => undone = Some(label),
-            _ => {}
+            Record::Redo(step) => {
+                if clean && !done.cancelled {
+                    message = Some(format!("Redid {}", step.label));
+                    self.undo.push(step);
+                } else {
+                    self.discard(step);
+                }
+            }
         }
 
         if !clean {
             self.dialog = Some(Dialog::Errors { title: format!("{} finished with problems", op.title), lines: done.errors });
         } else if done.cancelled {
             self.say(format!("{} cancelled", op.title));
-        } else if let Some(label) = undone {
-            self.say(format!("Undid {label}"));
-        } else if n > 0 {
-            let verb = match op.title {
-                "Copying" => "Copied",
-                "Moving" => "Moved",
-                "Deleting" => "Deleted",
-                _ => "Done:",
-            };
-            self.say(format!("{verb} {} item{}", fsx::fmt_count(n), if n == 1 { "" } else { "s" }));
+        } else if let Some(message) = message {
+            self.say(message);
         }
         let active = self.active;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
@@ -647,7 +743,9 @@ impl App {
                         Key::ArrowUp => tab.move_focus(cur.map_or(0, |f| if f >= cols { f - cols } else { f }), shift, ctrl),
                         Key::ArrowRight if grid => tab.move_focus(cur.map_or(0, |f| f + 1), shift, ctrl),
                         Key::ArrowLeft if grid => tab.move_focus(cur.map_or(0, |f| f.saturating_sub(1)), shift, ctrl),
+                        Key::Z if ctrl && shift => actions.push(Action::Redo),
                         Key::Z if ctrl => actions.push(Action::Undo),
+                        Key::Y if ctrl => actions.push(Action::Redo),
                         Key::Num1 if ctrl => actions.push(Action::SetView(ViewMode::Details)),
                         Key::Num2 if ctrl => actions.push(Action::SetView(ViewMode::Icons)),
                         Key::PageDown => tab.move_focus(cur.map_or(0, |f| f + page), shift, ctrl),
@@ -743,7 +841,8 @@ impl App {
             ctx.input(|i| i.raw.dropped_files.iter().filter_map(|f| f.path.clone()).collect());
         // Our own files dragged out and straight back in: not a copy request.
         if let Some((ours, when)) = &self.last_drag_out {
-            if when.elapsed() < Duration::from_secs(3) && dropped.iter().all(|d| ours.contains(d)) {
+            let recent = when.elapsed() < Duration::from_secs(3) || platform::os_drag_running();
+            if recent && dropped.iter().all(|d| ours.contains(d)) {
                 dropped.clear();
             }
         }
@@ -753,7 +852,7 @@ impl App {
                 self.complain("Open a folder first to drop files into it.");
             } else {
                 let dest = tab.path.clone();
-                self.run_op(OpKind::Copy { sources: dropped, dest }, ctx);
+                self.run_op(OpKind::Copy { sources: dropped, dest, clash: Clash::Ask }, ctx);
             }
         }
     }
@@ -917,35 +1016,48 @@ impl App {
             }
             Action::Sort(key) => self.tabs[self.active].set_sort(key, hidden),
             Action::CloseDialog => {
-                if let Some(Dialog::Properties(p)) = &self.dialog {
-                    p.job.cancel.store(true, Ordering::Relaxed);
+                match &self.dialog {
+                    Some(Dialog::Properties(p)) => p.job.cancel.store(true, Ordering::Relaxed),
+                    // Dismissing the question cancels the operation that asked it.
+                    Some(Dialog::Clash { job, .. }) => {
+                        if let Some(job) = self.ops.iter().find(|j| j.id == *job) {
+                            let _ = job.run.answer.send(None);
+                        }
+                    }
+                    _ => {}
                 }
                 self.dialog = None;
             }
             Action::CancelOp(i) => {
                 if let Some(op) = self.ops.get(i) {
-                    op.progress.cancel.store(true, Ordering::Relaxed);
+                    op.run.progress.cancel.store(true, Ordering::Relaxed);
                 }
             }
             Action::SetView(mode) => self.set_view(mode),
-            Action::Undo => {
-                let Some(item) = self.undo.pop() else {
-                    self.say("Nothing to undo");
-                    return;
-                };
-                let label = item.label();
-                let kind = match item {
-                    UndoItem::Moved { pairs, .. } => OpKind::MoveExact { pairs },
-                    // Undoing a copy or a new item recycles it, so even that can be taken back.
-                    UndoItem::Created { paths, .. } => OpKind::Trash { paths },
-                    UndoItem::Trashed(paths) => OpKind::Restore { paths },
-                };
-                let mut op = ops::start(kind, ctx.clone());
-                op.note = Note::Undo(label);
-                self.ops.push(op);
+            Action::Undo => match self.undo.pop() {
+                Some(step) => {
+                    let kind = OpKind::Replay { atoms: step.atoms.clone(), backward: true };
+                    self.start_job(kind, Record::Undo(step), ctx);
+                }
+                None => self.say("Nothing to undo"),
+            },
+            Action::Redo => match self.redo.pop() {
+                Some(step) => {
+                    let kind = OpKind::Replay { atoms: step.atoms.clone(), backward: false };
+                    self.start_job(kind, Record::Redo(step), ctx);
+                }
+                None => self.say("Nothing to redo"),
+            },
+            Action::AnswerClash(choice) => {
+                if let Some(Dialog::Clash { job, .. }) = self.dialog.take() {
+                    if let Some(job) = self.ops.iter().find(|j| j.id == job) {
+                        let _ = job.run.answer.send(choice);
+                    }
+                }
             }
             Action::DropInto { sources, dest, copy } => {
-                let kind = if copy { OpKind::Copy { sources, dest } } else { OpKind::Move { sources, dest } };
+                let clash = Clash::Ask;
+                let kind = if copy { OpKind::Copy { sources, dest, clash } } else { OpKind::Move { sources, dest, clash } };
                 self.run_op(kind, ctx);
             }
             Action::DragOut(paths) => self.drag_out(paths, ctx),
@@ -974,23 +1086,26 @@ impl App {
 
     /// Continues a drag outside the window as a real OS drag-and-drop, so the
     /// files can be dropped on the desktop, another explorer, an editor...
-    /// This blocks until the user lets go, which is how OS drags work.
+    /// On Windows this blocks until the user lets go (that is how its drags
+    /// work); on Linux the drag carries on in the background.
     fn drag_out(&mut self, paths: Vec<PathBuf>, ctx: &Context) {
         if !platform::start_os_drag(&paths) {
             return;
         }
         self.last_drag_out = Some((paths, Instant::now()));
-        // The OS drag loop consumed the mouse release; tell the UI the button is up.
-        let none = egui::Modifiers::NONE;
-        let up = Event::PointerButton {
-            pos: egui::pos2(-10.0, -10.0),
-            button: PointerButton::Primary,
-            pressed: false,
-            modifiers: none,
-        };
-        self.inject.push_back(Injected { events: vec![up, Event::PointerGone], modifiers: none });
-        // The target may have moved the files away.
-        self.tab_mut().refresh(ctx);
+        if cfg!(windows) {
+            // The OS drag loop consumed the mouse release; tell the UI the button is up.
+            let none = egui::Modifiers::NONE;
+            let up = Event::PointerButton {
+                pos: egui::pos2(-10.0, -10.0),
+                button: PointerButton::Primary,
+                pressed: false,
+                modifiers: none,
+            };
+            self.inject.push_back(Injected { events: vec![up, Event::PointerGone], modifiers: none });
+            // The target may have moved the files away.
+            self.tab_mut().refresh(ctx);
+        }
         ctx.request_repaint();
     }
 
@@ -1005,8 +1120,23 @@ impl App {
         });
     }
 
+    /// Starts an operation the user asked for; it lands in the undo history.
     fn run_op(&mut self, kind: OpKind, ctx: &Context) {
-        self.ops.push(ops::start(kind, ctx.clone()));
+        let what = match &kind {
+            OpKind::Copy { .. } => "copy",
+            OpKind::Move { .. } => "move",
+            OpKind::Trash { .. } => "delete",
+            OpKind::Delete { .. } => "permanent delete",
+            OpKind::Replay { .. } => "change",
+        };
+        self.start_job(kind, Record::New(what), ctx);
+    }
+
+    fn start_job(&mut self, kind: OpKind, record: Record, ctx: &Context) {
+        let id = self.next_job_id;
+        self.next_job_id += 1;
+        let run = ops::start(kind, self.holding.clone(), ctx.clone());
+        self.ops.push(Job { id, run, record });
     }
 
     fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
@@ -1054,9 +1184,9 @@ impl App {
             if let Some(c) = self.clipboard() {
                 let _ = c.clear();
             }
-            self.run_op(OpKind::Move { sources, dest }, ctx);
+            self.run_op(OpKind::Move { sources, dest, clash: Clash::Ask }, ctx);
         } else {
-            self.run_op(OpKind::Copy { sources, dest }, ctx);
+            self.run_op(OpKind::Copy { sources, dest, clash: Clash::Ask }, ctx);
         }
     }
 
@@ -1088,7 +1218,7 @@ impl App {
             Ok(()) => {
                 let tab = self.tab_mut();
                 tab.apply_rename(&rename.original, new_name, hidden);
-                self.remember(UndoItem::Moved { pairs: vec![(new_path, old_path)], rename: true });
+                self.remember(Step::new("rename", vec![Atom::Move(old_path, new_path)], false));
                 let tab = self.tab_mut();
                 if tab.search.is_none() {
                     tab.refresh(ctx);
@@ -1115,7 +1245,7 @@ impl App {
                 let name = target.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let tab = self.tab_mut();
                 tab.select_when_loaded(vec![name], true);
-                self.remember(UndoItem::Created { paths: vec![target], copy: false });
+                self.remember(Step::new("new item", vec![Atom::Create(target)], false));
                 let tab = self.tab_mut();
                 tab.refresh(ctx);
             }
@@ -1176,7 +1306,9 @@ impl App {
     // ------------------------------------------------------------------
 
     fn busy(&self) -> bool {
-        self.tab().loading || !self.ops.is_empty() || !self.inject.is_empty() || self.pending_shot.is_some()
+        // An operation waiting for an answer in a dialog does not count: the script has to answer it.
+        let working = !self.ops.is_empty() && !matches!(self.dialog, Some(Dialog::Clash { .. }));
+        self.tab().loading || working || !self.inject.is_empty() || self.pending_shot.is_some()
     }
 
     fn run_hooks(&mut self, ctx: &Context) {
@@ -1311,6 +1443,33 @@ impl App {
     }
 }
 
+/// Creates this run's holding area: a private folder where replaced and
+/// permanently deleted items wait so that undo can still reach them. It only
+/// helps for files on the same drive as the user's profile; elsewhere a
+/// permanent delete is immediately final. Leftovers from runs that crashed
+/// are cleared out once they are a day old.
+fn prepare_holding(scratch_profile: bool) -> Option<PathBuf> {
+    let base = dirs::data_local_dir()?.join(if scratch_profile { "blitz-scratch" } else { "blitz" }).join("held");
+    let mine = base.join(std::process::id().to_string());
+    std::fs::create_dir_all(&mine).ok()?;
+    let keep = mine.clone();
+    std::thread::spawn(move || {
+        let Ok(entries) = std::fs::read_dir(&base) else { return };
+        for entry in entries.flatten() {
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|age| age > Duration::from_secs(24 * 3600));
+            if stale && entry.path() != keep {
+                let _ = std::fs::remove_dir_all(entry.path());
+            }
+        }
+    });
+    Some(mine)
+}
+
 fn save_png(path: &std::path::Path, image: &egui::ColorImage) -> Result<(), Box<dyn std::error::Error>> {
     let file = std::io::BufWriter::new(std::fs::File::create(path)?);
     let mut encoder = png::Encoder::new(file, image.size[0] as u32, image.size[1] as u32);
@@ -1362,12 +1521,20 @@ impl eframe::App for App {
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         if self.persist {
             storage.set_string(settings::STORAGE_KEY, self.settings().to_text());
+            storage.set_string(history::STORAGE_KEY, history::to_text(&self.undo, &self.redo));
         }
     }
 
     /// Panel sizes and the like are stored by the UI library itself.
     fn persist_egui_memory(&self) -> bool {
         self.persist
+    }
+
+    /// Closing the app makes held deletes final.
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        if let Some(holding) = &self.holding {
+            let _ = std::fs::remove_dir_all(holding);
+        }
     }
 
     fn raw_input_hook(&mut self, _ctx: &Context, raw: &mut egui::RawInput) {

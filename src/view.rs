@@ -17,6 +17,7 @@ use eframe::egui::{
 use crate::app::{Action, App, Band, Dialog, DragState, Pal, address_id, rename_id, search_id, text_focused};
 use crate::fsx::{self, SortKey};
 use crate::icons::{self, Glyph};
+use crate::ops::Clash;
 use crate::platform::{self, Place};
 use crate::settings::ViewMode;
 use crate::tab::{Rename, Tab};
@@ -541,7 +542,7 @@ fn status_bar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) 
 
     // Right side: a running operation, else a message, else how fast the folder loaded.
     let mut right_edge = rect.right() - 12.0;
-    if let Some(op) = app.ops.first() {
+    if let Some(op) = app.ops.first().map(|job| &job.run) {
         let cancel_r = Rect::from_min_max(pos2(right_edge - 56.0, rect.top() + 3.0), pos2(right_edge, rect.bottom() - 3.0));
         let cancel = ui.interact(cancel_r, ui.id().with("op-cancel"), Sense::click());
         p.rect_filled(cancel_r, 5.0, if cancel.hovered() { pal.sel } else { pal.hover });
@@ -779,6 +780,7 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
         can_paste: app.can_paste(),
         show_hidden: app.show_hidden,
         undo: app.undo_label(),
+        redo: app.redo_label(),
         icons: app.view_mode == ViewMode::Icons,
     };
     let icons_mode = menu.icons;
@@ -1006,7 +1008,7 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
                 // Picture or icon on top, name underneath.
                 let art = Rect::from_min_size(pos2((cell.center().x - icon / 2.0).round(), cell.top() + 6.0), vec2(icon, icon));
                 let mut pictured = false;
-                if kind == fsx::Kind::Image && thumbs::supported(e.ext()) {
+                if thumbs::wanted(kind, e.ext()) {
                     let path = fsx::entry_path(&tab.path, e);
                     if let Some(texture) = thumbs.get(&path, e.modified, e.size, &ctx) {
                         let size = texture.size_vec2();
@@ -1015,6 +1017,13 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
                         let tint = if faded { Color32::WHITE.gamma_multiply(0.5) } else { Color32::WHITE };
                         p.image(texture.id(), r, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), tint);
                         p.rect_stroke(r, 0.0, Stroke::new(1.0, pal.border), StrokeKind::Outside);
+                        if kind == fsx::Kind::Video {
+                            // A small play badge tells a video frame from a picture.
+                            let c = r.right_bottom() - vec2(15.0, 15.0);
+                            p.circle_filled(c, 10.0, Color32::from_black_alpha(170));
+                            let play = vec![c + vec2(-3.5, -5.0), c + vec2(5.5, 0.0), c + vec2(-3.5, 5.0)];
+                            p.add(egui::Shape::convex_polygon(play, Color32::WHITE, Stroke::NONE));
+                        }
                         pictured = true;
                     }
                 }
@@ -1119,7 +1128,7 @@ fn drag_feedback(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Acti
     }
     let Some(pos) = pos.filter(|p| ctx.content_rect().contains(*p)) else {
         // Outside the window: from here on it is a drag between applications.
-        if cfg!(windows) && !app.selftest {
+        if platform::can_drag_out() && !app.selftest {
             actions.push(Action::DragOut(drag.paths.clone()));
             app.drag = None;
         }
@@ -1151,6 +1160,7 @@ struct MenuInfo {
     can_paste: bool,
     show_hidden: bool,
     undo: Option<String>,
+    redo: Option<String>,
     icons: bool,
 }
 
@@ -1193,6 +1203,9 @@ fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Actio
             None => "Undo".to_string(),
         };
         item(ui, &undo, "Ctrl+Z", info.undo.is_some(), Action::Undo);
+        if let Some(what) = &info.redo {
+            item(ui, &format!("Redo {what}"), "Ctrl+Y", true, Action::Redo);
+        }
         ui.separator();
         item(ui, "New folder", "Ctrl+Shift+N", here, Action::NewFolder);
         item(ui, "New file", "", here, Action::NewFile);
@@ -1234,7 +1247,7 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
                     format!("{} items will be deleted for good.", fsx::fmt_count(paths.len() as u64))
                 };
                 ui.label(what);
-                ui.colored_label(pal.dim, "This skips the recycle bin and cannot be undone.");
+                ui.colored_label(pal.dim, "This skips the recycle bin. Ctrl+Z can bring it back for 10 minutes, while Blitz stays open and only for files on your main drive.");
                 button_row(ui, |ui| {
                     let delete = Button::new(egui::RichText::new("Delete").color(Color32::WHITE)).fill(pal.error);
                     if ui.add(delete).clicked() || enter {
@@ -1290,6 +1303,39 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
                 button_row(ui, |ui| {
                     if ui.button("Close").clicked() || enter {
                         actions.push(Action::CloseDialog);
+                    }
+                });
+            }
+            Dialog::Clash { names, moving, .. } => {
+                let n = names.len();
+                ui.heading(if n == 1 {
+                    format!("“{}” is already here", names[0])
+                } else {
+                    format!("{} of these names are already here", fsx::fmt_count(n as u64))
+                });
+                if n > 1 {
+                    ScrollArea::vertical().max_height(120.0).show(ui, |ui| {
+                        for name in names {
+                            ui.colored_label(pal.dim, name);
+                        }
+                    });
+                }
+                ui.label(format!("What should happen to the {} being {}?", if n == 1 { "item" } else { "items" }, if *moving { "moved" } else { "copied" }));
+                ui.colored_label(pal.dim, "Replace swaps files and merges folders. Keep both adds a number to the new name.");
+                let (r, s, k) = ctx.input(|i| (i.key_pressed(Key::R), i.key_pressed(Key::S), i.key_pressed(Key::K)));
+                button_row(ui, |ui| {
+                    if ui.button("Cancel").clicked() {
+                        actions.push(Action::AnswerClash(None));
+                    }
+                    if ui.button("Keep both").on_hover_text("K").clicked() || k {
+                        actions.push(Action::AnswerClash(Some(Clash::KeepBoth)));
+                    }
+                    if ui.button("Skip").on_hover_text("S").clicked() || s {
+                        actions.push(Action::AnswerClash(Some(Clash::Skip)));
+                    }
+                    let replace = Button::new(egui::RichText::new("Replace").color(Color32::WHITE)).fill(pal.accent);
+                    if ui.add(replace).on_hover_text("R").clicked() || r {
+                        actions.push(Action::AnswerClash(Some(Clash::Replace)));
                     }
                 });
             }

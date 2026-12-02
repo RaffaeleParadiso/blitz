@@ -408,11 +408,38 @@ fn file_data_object(paths: &[PathBuf]) -> Option<windows::Win32::System::Com::ID
     }
 }
 
-/// Elsewhere there is no portable way to start an OS drag from this kind of
-/// window, so drags stay inside the application.
-#[cfg(not(windows))]
-pub fn start_os_drag(_paths: &[PathBuf]) -> bool {
-    false
+/// Linux: speak the X11 drag-and-drop protocol ourselves (see `xdnd.rs`).
+/// The drag then runs on its own thread until the button is released.
+#[cfg(unix)]
+pub fn start_os_drag(paths: &[PathBuf]) -> bool {
+    crate::xdnd::start(paths.to_vec())
+}
+
+/// Whether a drag can continue outside the window on this system. On Linux
+/// that takes an X server and the window itself running on X11 (the default
+/// here whenever one is available; see `main.rs`).
+pub fn can_drag_out() -> bool {
+    #[cfg(windows)]
+    {
+        true
+    }
+    #[cfg(unix)]
+    {
+        let set = |name: &str| std::env::var_os(name).is_some_and(|v| !v.is_empty());
+        set("DISPLAY") && !set("WAYLAND_DISPLAY")
+    }
+}
+
+/// True while a drag handed to the system is still in flight.
+pub fn os_drag_running() -> bool {
+    #[cfg(unix)]
+    {
+        crate::xdnd::running()
+    }
+    #[cfg(windows)]
+    {
+        false
+    }
 }
 
 #[cfg(test)]
