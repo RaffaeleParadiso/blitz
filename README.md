@@ -51,7 +51,7 @@ Tabs, back / forward / up with history, breadcrumb address bar (click to type a 
 - **Two panes.** F8 splits the window into two folders side by side. Tab switches between them, F6 copies the selection to the other pane and Shift+F6 moves it; dragging between the panes works too.
 - **Search filters.** Add filters to any search or filter text: `size:>10mb`, `size:<500kb`, `type:image` (also `video`, `audio`, `doc`, `archive`, `code`, `text`, `app`, `folder`, `file`), `ext:pdf` or `ext:jpg,png`, `modified:today` (also `yesterday`, `week`, `month`, `year`, `>2026-01-31`, `<2026-01-31`). Example: `report type:doc modified:month`.
 - **Search the whole computer.** Ctrl+Shift+F turns the search box into a search of every fixed disk by name, with results as you type. The first use reads all file names into memory (about 18 seconds for 4.7 million files on the machine it was developed on); after that a search takes a few milliseconds. The index lives only while Blitz runs, follows changes in the folders you have open, and is read again when it is more than ten minutes old or when you press F5. Network drives, removable drives and, inside WSL, the Windows drives are left out.
-- **Folder sizes and a size map.** An option in the settings fills the Size column for folders (it has to read every subfolder, so it is off by default). Ctrl+3 shows the current folder as a map of tiles sized by what takes the space; double-click a tile to go in.
+- **Folder sizes and a size map.** Ctrl+Shift+S fills the Size column for the folders in the folder you are in, and that choice is remembered for that folder; press it again to switch it off there. Working out a size means reading every subfolder, so nothing is measured until you ask. An option in the settings switches sizes on everywhere instead, and a folder's own choice still wins. Ctrl+3 shows the current folder as a map of tiles sized by what takes the space; double-click a tile to go in.
 - **Transfer window.** Longer copies and moves show progress, speed and the time left, and can be paused, resumed or cancelled one by one.
 - **Name clashes, file by file.** The clash question lists every clashing name with the size and date of both copies, and each can get its own answer (replace, skip, keep both); the buttons decide for the rest.
 - **Network and cloud places.** "Add network place…" in the sidebar takes `\\server\share` or `smb://server/share` (on Linux the address is mounted through the desktop with `gio`, and `sftp://` addresses work the same way). There is no built-in SFTP client on Windows. Folders of OneDrive, Dropbox, Google Drive, iCloud Drive, Nextcloud, pCloud and MEGA are listed under Cloud when present; on Windows, files that are online-only carry a small cloud badge and are never downloaded just to draw a thumbnail.
@@ -80,7 +80,10 @@ date_format = day_first
 # home, last, or a folder
 start_in = D:\Projects
 pin = D:\Projects\website
-folder_sizes = on
+# folder sizes everywhere, and folders with their own choice
+folder_sizes = off
+sizes_on = D:\Projects
+sizes_off = C:\Windows
 two_panes = on
 network = \\nas\media
 # only shortcuts that differ from the defaults are written
@@ -117,6 +120,7 @@ These are the defaults; all but the clipboard keys can be changed in the setting
 | Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo the last file operation |
 | Ctrl+A | Select all |
 | Ctrl+1 / Ctrl+2 / Ctrl+3 | Details view / icon view / size map |
+| Ctrl+Shift+S | Folder sizes on or off for the current folder (remembered per folder) |
 | F8 / Tab | Two panes on or off / switch pane |
 | F6 / Shift+F6 | Copy / move the selection to the other pane |
 | Ctrl + mouse wheel | Resize icons |

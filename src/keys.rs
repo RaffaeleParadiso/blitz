@@ -36,6 +36,7 @@ pub enum Command {
     ViewDetails,
     ViewIcons,
     ViewMap,
+    FolderSizesHere,
     SplitView,
     SwitchPane,
     CopyToOtherPane,
@@ -43,7 +44,7 @@ pub enum Command {
 }
 
 impl Command {
-    pub const ALL: [Command; 30] = [
+    pub const ALL: [Command; 31] = [
         Command::Open,
         Command::Back,
         Command::Forward,
@@ -68,6 +69,7 @@ impl Command {
         Command::ViewDetails,
         Command::ViewIcons,
         Command::ViewMap,
+        Command::FolderSizesHere,
         Command::SplitView,
         Command::SwitchPane,
         Command::CopyToOtherPane,
@@ -105,6 +107,7 @@ impl Command {
             Command::ViewDetails => "view_details",
             Command::ViewIcons => "view_icons",
             Command::ViewMap => "view_map",
+            Command::FolderSizesHere => "folder_sizes_here",
             Command::SplitView => "split_view",
             Command::SwitchPane => "switch_pane",
             Command::CopyToOtherPane => "copy_to_other_pane",
@@ -141,6 +144,7 @@ impl Command {
             Command::ViewDetails => "Details view",
             Command::ViewIcons => "Icon view",
             Command::ViewMap => "Size map",
+            Command::FolderSizesHere => "Folder sizes in this folder, on or off",
             Command::SplitView => "Two panes",
             Command::SwitchPane => "Switch to the other pane",
             Command::CopyToOtherPane => "Copy to the other pane",
@@ -198,6 +202,7 @@ impl Command {
             Command::ViewDetails => "Ctrl+1",
             Command::ViewIcons => "Ctrl+2",
             Command::ViewMap => "Ctrl+3",
+            Command::FolderSizesHere => "Ctrl+Shift+S",
             Command::SplitView => "F8",
             Command::SwitchPane => "Tab",
             Command::CopyToOtherPane => "F6",

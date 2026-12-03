@@ -147,6 +147,8 @@ pub enum Action {
     TogglePin(PathBuf),
     SearchEverywhere,
     ToggleSplit,
+    /// Switch folder sizes for the folder on screen, and remember it for that folder.
+    FolderSizesHere,
     SwitchPane,
     /// A click landed in the pane showing this tab: give it the keyboard.
     FocusPane(usize),
@@ -1187,6 +1189,7 @@ impl App {
             Command::ViewDetails => Action::SetView(ViewMode::Details),
             Command::ViewIcons => Action::SetView(ViewMode::Icons),
             Command::ViewMap => Action::SetView(ViewMode::Map),
+            Command::FolderSizesHere => Action::FolderSizesHere,
             Command::SplitView => Action::ToggleSplit,
             Command::SwitchPane => Action::SwitchPane,
             Command::CopyToOtherPane => Action::ToOtherPane { moving: false },
@@ -1535,6 +1538,22 @@ impl App {
                 self.save_settings();
             }
             Action::SearchEverywhere => self.search_everywhere(ctx),
+            Action::FolderSizesHere => {
+                let tab = self.tab();
+                if tab.archive.is_some() {
+                    self.say("Folders inside an archive always show their size");
+                } else if tab.path.as_os_str().is_empty() || tab.search.is_some() {
+                    self.say("Open a folder first: folder sizes are switched per folder");
+                } else {
+                    let folder = tab.path.clone();
+                    let shown = !self.settings.sizes_shown_in(&folder);
+                    self.settings.set_sizes_in(&folder, shown);
+                    self.save_settings();
+                    let key = self.settings.keys.label(Command::FolderSizesHere);
+                    let again = if key.is_empty() { String::new() } else { format!("  ·  {key} switches back") };
+                    self.say(format!("Folder sizes {} for this folder, and remembered{again}", if shown { "on" } else { "off" }));
+                }
+            }
             Action::OpenSettings => {
                 self.save_settings();
                 self.dialog = Some(Dialog::Settings);

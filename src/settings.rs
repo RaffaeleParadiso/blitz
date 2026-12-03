@@ -129,6 +129,9 @@ pub struct Settings {
     pub single_instance: bool,
     /// Work out and show the total size of folders (reads every subfolder).
     pub folder_sizes: bool,
+    /// Folders with their own choice about folder sizes, whatever `folder_sizes`
+    /// says: true shows them there, false does not. Only that folder, not the ones inside it.
+    pub folder_size_rules: Vec<(PathBuf, bool)>,
     pub keys: crate::keys::Keymap,
 
     // ---- how things were left ----
@@ -163,6 +166,7 @@ impl Default for Settings {
             hold_minutes: 10,
             single_instance: true,
             folder_sizes: false,
+            folder_size_rules: Vec::new(),
             keys: crate::keys::Keymap::default(),
             view: ViewMode::Details,
             icon_size: 96.0,
@@ -276,6 +280,7 @@ impl Settings {
                     }
                 }
                 "folder_sizes" => s.folder_sizes = yes(value),
+                "sizes_on" | "sizes_off" if !value.is_empty() => s.set_sizes_in(std::path::Path::new(value), key.trim() == "sizes_on"),
                 "two_panes" => s.split = yes(value),
                 "network" if !value.is_empty() => s.network.push(PathBuf::from(value)),
                 key if key.starts_with("key.") => s.keys.apply(&key[4..], value),
@@ -382,6 +387,9 @@ impl Settings {
         for p in &self.network {
             put("network", p.to_string_lossy().into_owned());
         }
+        for (folder, shown) in &self.folder_size_rules {
+            put(if *shown { "sizes_on" } else { "sizes_off" }, folder.to_string_lossy().into_owned());
+        }
         let changed_keys = self.keys.changed_lines();
         if !changed_keys.is_empty() {
             out.push_str("\n# --- keyboard shortcuts changed from the defaults (key.<command> = Ctrl+Shift+N, F5 ...) ---\n");
@@ -406,6 +414,19 @@ impl Settings {
         self.pinned.iter().any(|p| p == folder)
     }
 
+    /// Whether the Size column is filled in for the folders listed in `folder`.
+    pub fn sizes_shown_in(&self, folder: &std::path::Path) -> bool {
+        self.folder_size_rules.iter().find(|(f, _)| f == folder).map_or(self.folder_sizes, |(_, shown)| *shown)
+    }
+
+    /// Remembers a choice for one folder; it holds until changed there again.
+    pub fn set_sizes_in(&mut self, folder: &std::path::Path, shown: bool) {
+        self.folder_size_rules.retain(|(f, _)| f != folder);
+        if !folder.as_os_str().is_empty() {
+            self.folder_size_rules.push((folder.to_path_buf(), shown));
+        }
+    }
+
     pub fn toggle_pin(&mut self, folder: &std::path::Path) {
         if self.is_pinned(folder) {
             self.pinned.retain(|p| p != folder);
@@ -419,6 +440,32 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn folder_sizes_per_folder() {
+        use std::path::Path;
+        let (big, photos, other) = (Path::new("/data/big"), Path::new("/data/photos"), Path::new("/data/other"));
+        let mut s = Settings::default();
+        assert!(!s.sizes_shown_in(photos));
+
+        // Switched on for one folder: only that folder, not the ones inside it.
+        s.set_sizes_in(photos, true);
+        assert!(s.sizes_shown_in(photos) && !s.sizes_shown_in(other) && !s.sizes_shown_in(&photos.join("2026")));
+
+        // A folder's own choice outlives a change of the general setting, both ways.
+        s.set_sizes_in(big, false);
+        s.folder_sizes = true;
+        assert!(s.sizes_shown_in(other) && s.sizes_shown_in(photos) && !s.sizes_shown_in(big));
+
+        // Changing one's mind replaces the choice instead of piling up lines.
+        s.set_sizes_in(big, true);
+        assert!(s.sizes_shown_in(big));
+        assert_eq!(s.folder_size_rules.len(), 2);
+
+        // And it is what the settings file brings back.
+        let back = Settings::parse(&s.to_text());
+        assert_eq!(back.folder_size_rules, s.folder_size_rules);
+    }
 
     #[test]
     fn round_trip() {
@@ -435,6 +482,7 @@ mod tests {
             hold_minutes: 3,
             single_instance: false,
             folder_sizes: true,
+            folder_size_rules: vec![(PathBuf::from("/data/big"), false), (PathBuf::from("/data/photos"), true)],
             keys: {
                 let mut k = crate::keys::Keymap::default();
                 k.apply("rename", "Ctrl+T");

@@ -900,8 +900,9 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>, t
     let ctx = ui.ctx().clone();
     ui.spacing_mut().item_spacing = Vec2::ZERO;
     let typing = text_focused(&ctx) || !is_active;
-    let show_sizes = app.settings.folder_sizes;
-    let menu = menu_info(app);
+    let show_sizes = app.settings.sizes_shown_in(&app.tabs[ti].path);
+    let mut menu = menu_info(app);
+    menu.folder_sizes = show_sizes;
     let icons_mode = menu.view == ViewMode::Icons;
     let icon = app.settings.icon_size;
     let row_h = app.settings.density.row_height();
@@ -1336,6 +1337,8 @@ struct MenuInfo {
     view: ViewMode,
     two_panes: bool,
     pinned: Vec<PathBuf>,
+    /// Folder sizes are shown in the folder the menu is for.
+    folder_sizes: bool,
 }
 
 fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Action>) {
@@ -1440,6 +1443,7 @@ fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Actio
         }
         item(ui, if info.two_panes { "One pane" } else { "Two panes" }, "F8", true, Action::ToggleSplit);
         item(ui, if info.show_hidden { "Hide hidden items" } else { "Show hidden items" }, "Ctrl+H", true, Action::ToggleHidden);
+        item(ui, if info.folder_sizes { "Hide folder sizes here" } else { "Show folder sizes here" }, "Ctrl+Shift+S", here, Action::FolderSizesHere);
         item(ui, "Refresh", "F5", true, Action::Refresh);
         ui.separator();
         item(ui, "Open terminal here", "", in_folder, Action::Terminal);
@@ -1802,8 +1806,8 @@ fn settings_screen(parts: SettingsParts<'_>, ui: &mut Ui, ctx: &Context, pal: &P
 
             ui.label("Folder sizes");
             changed |= ui
-                .checkbox(&mut s.folder_sizes, "Work out and show the size of folders")
-                .on_hover_text("Reads everything inside each folder on screen, in the background")
+                .checkbox(&mut s.folder_sizes, "Work out and show the size of folders, everywhere")
+                .on_hover_text("Reads everything inside each folder on screen, in the background. To switch them for one folder only, use its shortcut (Ctrl+Shift+S) while in that folder: the choice is remembered for that folder.")
                 .changed();
             ui.end_row();
 
@@ -2074,6 +2078,7 @@ fn menu_info(app: &App) -> MenuInfo {
         view: app.settings.view,
         pinned: app.settings.pinned.clone(),
         two_panes: app.pane.is_some(),
+        folder_sizes: false,
     }
 }
 
