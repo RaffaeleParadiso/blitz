@@ -3,6 +3,8 @@
 //!
 //! * Windows: `%APPDATA%\blitz\settings.conf`
 //! * Linux:   `~/.config/blitz/settings.conf`
+//! * or, when a `settings.conf` lies next to the program file, that one
+//!   (and then everything else Blitz saves goes into `data` beside it)
 //!
 //! The file is `key = value` lines with `#` comments. Unknown keys and bad
 //! values are ignored, so a typo never stops the app from starting. The
@@ -196,9 +198,40 @@ fn yes(value: &str) -> bool {
     matches!(value.to_ascii_lowercase().as_str(), "true" | "yes" | "on" | "1")
 }
 
+/// The folder of the program file, when Blitz is set up to keep everything it
+/// saves beside itself: that is the case whenever a `settings.conf` lies next
+/// to the program. Such a folder can be moved or copied as a whole.
+pub fn portable_dir() -> Option<PathBuf> {
+    static DIR: std::sync::OnceLock<Option<PathBuf>> = std::sync::OnceLock::new();
+    DIR.get_or_init(|| {
+        let dir = std::env::current_exe().ok()?.parent()?.to_path_buf();
+        dir.join("settings.conf").is_file().then_some(dir)
+    })
+    .clone()
+}
+
+/// Where `profile` keeps its files inside a self-contained folder: the
+/// settings file directly in it, everything else under `data`. Scripted runs
+/// that save get a folder of their own, and scratch runs save nothing.
+fn home_in(dir: &std::path::Path, profile: &str) -> Option<PathBuf> {
+    match profile {
+        "blitz" => Some(dir.to_path_buf()),
+        "blitz-selftest" => Some(dir.join("selftest")),
+        _ => None,
+    }
+}
+
+/// The self-contained folder of `profile`, if Blitz runs from one.
+pub fn portable_home(profile: &str) -> Option<PathBuf> {
+    home_in(&portable_dir()?, profile)
+}
+
 impl Settings {
     /// Where the file lives for a profile name ("blitz" for normal use).
     pub fn file_path(profile: &str) -> Option<PathBuf> {
+        if let Some(home) = portable_home(profile) {
+            return Some(home.join("settings.conf"));
+        }
         Some(dirs::config_dir()?.join(profile).join("settings.conf"))
     }
 
@@ -440,6 +473,15 @@ impl Settings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn self_contained_folder() {
+        let dir = std::path::Path::new("/apps/Blitz");
+        assert_eq!(home_in(dir, "blitz"), Some(dir.to_path_buf()));
+        // Scripted runs never share the real settings, and scratch runs save nothing.
+        assert_eq!(home_in(dir, "blitz-selftest"), Some(dir.join("selftest")));
+        assert_eq!(home_in(dir, "blitz-scratch"), None);
+    }
 
     #[test]
     fn folder_sizes_per_folder() {

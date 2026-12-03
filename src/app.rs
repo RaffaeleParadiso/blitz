@@ -2158,7 +2158,12 @@ impl App {
 /// permanent delete is immediately final. Leftovers from runs that crashed
 /// are cleared out once they are a day old.
 fn prepare_holding(scratch_profile: bool) -> Option<PathBuf> {
-    let base = dirs::data_local_dir()?.join(if scratch_profile { "blitz-scratch" } else { "blitz" }).join("held");
+    let base = match settings::portable_home("blitz").filter(|_| !scratch_profile) {
+        // Self-contained: the holding area is in Blitz's own folder too, so it
+        // covers the drive that folder is on.
+        Some(home) => home.join("data").join("held"),
+        None => dirs::data_local_dir()?.join(if scratch_profile { "blitz-scratch" } else { "blitz" }).join("held"),
+    };
     let mine = base.join(std::process::id().to_string());
     std::fs::create_dir_all(&mine).ok()?;
     let keep = mine.clone();

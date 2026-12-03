@@ -174,7 +174,12 @@ fn main() -> eframe::Result {
     if let Some(place) = place {
         viewport = viewport.with_position(place);
     }
-    let native = eframe::NativeOptions { viewport, vsync: true, persist_window: remember, ..Default::default() };
+    // In a self-contained folder that file lies in `data` beside the program.
+    let persistence_path = settings::portable_home(app_id).map(|home| home.join("data")).and_then(|data| {
+        std::fs::create_dir_all(&data).ok()?;
+        Some(data.join("app.ron"))
+    });
+    let native = eframe::NativeOptions { viewport, vsync: true, persist_window: remember, persistence_path, ..Default::default() };
     eframe::run_native(app_id, native, Box::new(move |cc| Ok(Box::new(app::App::new(cc, opts)))))
 }
 

@@ -24,7 +24,12 @@ pub fn set_waker(ctx: &Context) {
 }
 
 fn port_file() -> Option<PathBuf> {
-    Some(dirs::data_local_dir()?.join("blitz").join("instance.port"))
+    // A self-contained folder is its own instance, apart from an installed Blitz.
+    let dir = match crate::settings::portable_home("blitz") {
+        Some(home) => home.join("data"),
+        None => dirs::data_local_dir()?.join("blitz"),
+    };
+    Some(dir.join("instance.port"))
 }
 
 /// Asks an already running window to open `folder`. True if one took it.

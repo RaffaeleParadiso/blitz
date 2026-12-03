@@ -92,6 +92,20 @@ key.new_tab = Ctrl+T, Ctrl+Shift+U
 
 Window geometry and the undo history are kept separately in `app.ron` under `%APPDATA%\blitz\data` (Windows) or `~/.local/share/blitz` (Linux). Nothing is stored in the program file itself. `blitz --fresh` starts with default settings and saves nothing.
 
+### Everything in one folder
+
+Put the program file in a folder of its own together with a file named `settings.conf` (an empty one will do) and Blitz keeps everything it saves in that folder instead of the places above:
+
+```
+Blitz\
+  blitz.exe
+  settings.conf      your settings
+  data\app.ron       window size and position, undo history
+  data\held\         permanently deleted items while they can still be undone
+```
+
+The folder can be moved or copied as a whole, to another disk or a USB stick. Without a `settings.conf` beside the program, the usual locations are used. Only short-lived working files (a file opened straight from an archive, for example) still go to the system's temporary folder.
+
 ## Installing
 
 `packaging/` holds per-user install and uninstall scripts for Windows (PowerShell, plus an Inno Setup script for a regular `setup.exe`) and Linux (shell script and menu entry); see `packaging/README.md`. They copy the one program file and add a menu entry, without administrator rights. There are no automatic updates.
