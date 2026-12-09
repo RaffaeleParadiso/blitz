@@ -2,3 +2,4 @@
 # when the repository is checked out on Windows (WSL reads them from /mnt/c).
 *.sh      text eol=lf
 *.desktop text eol=lf
+*.ico     binary

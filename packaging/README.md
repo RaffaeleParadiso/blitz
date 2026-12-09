@@ -8,7 +8,9 @@ Blitz is one program file with no data files, so installing it means copying tha
 | `windows/blitz.iss` | Inno Setup script for a normal `setup.exe` |
 | `linux/install.sh`, `linux/uninstall.sh` | Install / remove on Linux |
 | `linux/blitz.desktop` | The menu entry for Linux desktops |
-| `blitz.svg` | The icon (the same amber folder the window shows) |
+| `blitz.svg` | The icon for Linux menus: an amber folder with a lightning bolt |
+| `windows/blitz.ico` | The same icon for Windows. The build puts it into `blitz.exe`, and the window shows it on both systems |
+| `windows/make-icon.py` | Draws `blitz.ico` again after a change to the drawing (needs Python with Pillow) |
 
 ## 1. Build the program
 

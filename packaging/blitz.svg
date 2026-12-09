@@ -1,6 +1,6 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Blitz icon: the same amber folder the program draws for its window icon
-     (see app_icon in src/main.rs). Transparent background. -->
+<!-- Blitz icon: an amber folder with a lightning bolt, the same drawing as
+     windows/blitz.ico (see windows/make-icon.py). Transparent background. -->
 <svg xmlns="http://www.w3.org/2000/svg" width="64" height="64" viewBox="0 0 64 64">
   <title>Blitz</title>
   <!-- tab and back of the folder -->
@@ -8,4 +8,6 @@
   <rect x="5" y="16" width="54" height="24" rx="6" ry="6" fill="#D99A1E"/>
   <!-- front of the folder -->
   <rect x="5" y="22" width="54" height="32" rx="6" ry="6" fill="#F6C44F"/>
+  <!-- lightning bolt -->
+  <polygon points="37,25 24.5,39.5 31.5,39.5 27.5,51.5 40.5,36.5 33.5,36.5" fill="#2A2E37"/>
 </svg>

@@ -265,33 +265,15 @@ fn attach_console() {
     }
 }
 
-/// A small folder icon drawn in code, so the binary carries no image assets.
+/// The icon of the window and the taskbar: the same picture that is built
+/// into blitz.exe (packaging/windows/blitz.ico, its largest size).
 fn app_icon() -> egui::IconData {
-    const N: usize = 64;
-    let mut rgba = vec![0u8; N * N * 4];
-    let inside = |x: f32, y: f32, x0: f32, y0: f32, x1: f32, y1: f32, r: f32| -> bool {
-        if x < x0 || x > x1 || y < y0 || y > y1 {
-            return false;
+    let ico = include_bytes!("../packaging/windows/blitz.ico");
+    match image::load_from_memory_with_format(ico, image::ImageFormat::Ico) {
+        Ok(picture) => {
+            let picture = picture.into_rgba8();
+            egui::IconData { width: picture.width(), height: picture.height(), rgba: picture.into_raw() }
         }
-        let cx = x.clamp(x0 + r, x1 - r);
-        let cy = y.clamp(y0 + r, y1 - r);
-        (x - cx).powi(2) + (y - cy).powi(2) <= r * r
-    };
-    for py in 0..N {
-        for px in 0..N {
-            let (x, y) = (px as f32 + 0.5, py as f32 + 0.5);
-            let color = if inside(x, y, 5.0, 22.0, 59.0, 54.0, 6.0) {
-                Some([0xF6, 0xC4, 0x4F])
-            } else if inside(x, y, 5.0, 10.0, 30.0, 30.0, 5.0) || inside(x, y, 5.0, 16.0, 59.0, 40.0, 6.0) {
-                Some([0xD9, 0x9A, 0x1E])
-            } else {
-                None
-            };
-            if let Some([r, g, b]) = color {
-                let i = (py * N + px) * 4;
-                rgba[i..i + 4].copy_from_slice(&[r, g, b, 0xFF]);
-            }
-        }
+        Err(_) => egui::IconData::default(),
     }
-    egui::IconData { rgba, width: N as u32, height: N as u32 }
 }
