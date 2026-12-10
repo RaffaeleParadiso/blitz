@@ -738,6 +738,12 @@ fn status_bar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) 
         if tab.sel_size > 0 {
             left.push_str(&format!("  ·  {}", fsx::fmt_size(tab.sel_size)));
         }
+        // One item picked in a cloud folder: what its mark means, in words.
+        if let (1, Some(vi), None) = (tab.sel_count, tab.focus, &tab.search) {
+            if let Some((state, program)) = tab.view.get(vi).map(|_| tab.entry(vi)).filter(|e| e.selected).and_then(|e| app.cloud.peek(&tab.path, e.fname())) {
+                left.push_str(&format!("  ·  {program}: {}", state.label()));
+            }
+        }
     }
 
     // Right side: a running operation, else a message, else how fast the folder loaded.
@@ -1019,6 +1025,7 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>, t
     let band = &mut app.band;
     let drag = &mut app.drag;
     let thumbs = &mut app.thumbs;
+    let cloud = &mut app.cloud;
     let cut = &app.cut;
     let draggable = !tab.path.as_os_str().is_empty();
 
@@ -1194,6 +1201,16 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>, t
         let hover = if band.is_none() && drag.is_none() { resp.hover_pos().and_then(item_at) } else { None };
         let rename_row = tab.rename_row();
         let dim = pal.faint.lerp_to_gamma(pal.dim, 0.5);
+        // How the rows on screen stand with their cloud, where a sync program
+        // can be asked (Linux). Search results come from many folders and are left alone.
+        let synced = if cfg!(unix) && draggable && !tab.remote && tab.archive.is_none() && tab.search.is_none() && tab.everywhere.is_none() {
+            cloud.marks(&ctx, &tab.path, (first..last).map(|vi| tab.entry(vi).fname()))
+        } else {
+            Default::default()
+        };
+        if let Some(wait) = synced.again {
+            ctx.request_repaint_after(wait);
+        }
 
         for vi in first..last {
             let e = &tab.entries[tab.view[vi] as usize];
@@ -1255,6 +1272,9 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>, t
                 if e.flags & fsx::F_ONLINE != 0 {
                     let corner = Rect::from_min_size(art.right_bottom() - vec2(22.0, 22.0), vec2(16.0, 16.0));
                     icons::online_badge(&p, corner, pal.accent, if e.selected { pal.sel } else { pal.bg });
+                } else if let Some(state) = synced.get(vi - first) {
+                    let corner = Rect::from_min_size(art.right_bottom() - vec2(22.0, 22.0), vec2(16.0, 16.0));
+                    icons::sync_badge(&p, corner, state, pal.dark, pal.accent, if e.selected { pal.sel } else { pal.bg });
                 }
                 let text_top = art.bottom() + 5.0;
                 match tab.rename.as_mut() {
@@ -1285,6 +1305,9 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>, t
             if e.flags & fsx::F_ONLINE != 0 {
                 let corner = Rect::from_min_size(icon_r.center() + vec2(1.0, 0.0), vec2(9.0, 9.0));
                 icons::online_badge(&p, corner, pal.accent, if e.selected { pal.sel } else { pal.bg });
+            } else if let Some(state) = synced.get(vi - first) {
+                let corner = Rect::from_min_size(icon_r.center() + vec2(1.0, 0.0), vec2(9.0, 9.0));
+                icons::sync_badge(&p, corner, state, pal.dark, pal.accent, if e.selected { pal.sel } else { pal.bg });
             }
             match tab.rename.as_mut() {
                 Some(rn) if rename_row == Some(vi) => {
@@ -1626,7 +1649,7 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
         ui.spacing_mut().item_spacing.y = 8.0;
         match dialog {
             Dialog::Settings => {
-                let parts = SettingsParts { settings: &mut app.settings, start_folder: &mut app.start_folder_text, pin_text: &mut app.pin_text, file: app.settings_path.as_deref(), capturing: app.capturing };
+                let parts = SettingsParts { settings: &mut app.settings, start_folder: &mut app.start_folder_text, pin_text: &mut app.pin_text, file: app.settings_path.as_deref(), capturing: app.capturing, drawn_with: &app.drawn_with };
                 settings_screen(parts, ui, ctx, pal, actions, enter);
             }
             Dialog::ConfirmDelete { paths, permanent } => {
@@ -1930,6 +1953,8 @@ struct SettingsParts<'a> {
     file: Option<&'a Path>,
     /// The command whose shortcut is waiting for a key press.
     capturing: Option<Command>,
+    /// What draws the window.
+    drawn_with: &'a str,
 }
 
 
@@ -1945,7 +1970,7 @@ fn choice<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(&str, T)]
 }
 
 fn settings_screen(parts: SettingsParts<'_>, ui: &mut Ui, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>, enter: bool) {
-    let SettingsParts { settings: s, start_folder, pin_text, file, capturing } = parts;
+    let SettingsParts { settings: s, start_folder, pin_text, file, capturing, drawn_with } = parts;
     // Enter in the "add a folder" field adds the folder; it must not also close the screen.
     let mut pin_enter = false;
     ui.set_width(540.0);
@@ -2200,6 +2225,12 @@ fn settings_screen(parts: SettingsParts<'_>, ui: &mut Ui, ctx: &Context, pal: &P
             None => {
                 ui.colored_label(pal.dim, "No settings folder is available on this system.");
             }
+        }
+
+        if !drawn_with.is_empty() {
+            heading(ui, "Graphics");
+            ui.label(format!("The window is drawn with {drawn_with}."));
+            ui.colored_label(pal.dim, "Chosen at every start: OpenGL where it works, otherwise the system's other way of drawing. Starting Blitz with --software leaves the graphics card alone.");
         }
     });
 

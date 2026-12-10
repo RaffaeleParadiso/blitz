@@ -289,6 +289,52 @@ fn cloud(p: &Painter, g: &Grid, stroke: Stroke) {
     p.add(Shape::closed_line(outline, stroke));
 }
 
+/// A small mark for how a file stands with its cloud: a coloured disc with a
+/// sign in it. The colour carries the meaning at the size of a list row,
+/// where the sign is only a few pixels.
+pub fn sync_badge(p: &Painter, corner: Rect, state: crate::cloud::State, dark: bool, accent: Color32, backdrop: Color32) {
+    use crate::cloud::State;
+    // Not on this computer: the same cloud a file gets on Windows.
+    if state == State::Online {
+        return online_badge(p, corner, accent, backdrop);
+    }
+    let color = match (state, dark) {
+        (State::Synced, true) => Color32::from_rgb(0x3F, 0xB9, 0x6B),
+        (State::Synced, false) => Color32::from_rgb(0x1E, 0x9A, 0x4F),
+        (State::Syncing, true) => Color32::from_rgb(0x4C, 0x9A, 0xF0),
+        (State::Syncing, false) => Color32::from_rgb(0x1F, 0x78, 0xD8),
+        (State::Error, true) => Color32::from_rgb(0xE5, 0x5B, 0x5B),
+        (State::Error, false) => Color32::from_rgb(0xD0, 0x3A, 0x3A),
+        (_, true) => Color32::from_rgb(0x8A, 0x8F, 0x98),
+        (_, false) => Color32::from_rgb(0x7A, 0x80, 0x8A),
+    };
+    let center = corner.center();
+    p.circle_filled(center, corner.width() * 0.62, backdrop);
+    p.circle_filled(center, corner.width() * 0.5, color);
+    let g = Grid::new(corner);
+    let st = Stroke::new(g.w(1.9), Color32::WHITE);
+    match state {
+        State::Synced => poly(p, &g, &[(4.6, 8.4), (7.0, 10.7), (11.4, 5.6)], st),
+        State::Syncing => {
+            // Two arrows chasing each other round.
+            p.add(Shape::line(arc(&g, 8.0, 8.0, 3.3, 200.0, 330.0), st));
+            p.add(Shape::line(arc(&g, 8.0, 8.0, 3.3, 20.0, 150.0), st));
+            filled(p, &g, &[(9.6, 3.6), (12.9, 5.2), (10.0, 7.4)], Color32::WHITE);
+            filled(p, &g, &[(6.4, 12.4), (3.1, 10.8), (6.0, 8.6)], Color32::WHITE);
+        }
+        State::Paused => {
+            poly(p, &g, &[(6.2, 5.0), (6.2, 11.0)], st);
+            poly(p, &g, &[(9.8, 5.0), (9.8, 11.0)], st);
+        }
+        State::Ignored => poly(p, &g, &[(4.8, 8.0), (11.2, 8.0)], st),
+        State::Error => {
+            poly(p, &g, &[(8.0, 3.8), (8.0, 8.8)], st);
+            p.circle_filled(g.p(8.0, 11.6), g.w(1.1), Color32::WHITE);
+        }
+        State::Online => {}
+    }
+}
+
 /// A small cloud mark for files that are stored online and not downloaded.
 pub fn online_badge(p: &Painter, corner: Rect, color: Color32, backdrop: Color32) {
     p.circle_filled(corner.center(), corner.width() * 0.62, backdrop);

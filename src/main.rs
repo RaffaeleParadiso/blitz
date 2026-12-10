@@ -6,20 +6,25 @@
 //!   --fresh               ignore and do not save remembered settings (and always a new window)
 //!   --at X,Y  --size W,H  window position and size, in points
 //!   --wayland             (Linux) native Wayland window; files cannot be dragged out
+//!   --software            draw on the processor and leave the graphics card alone
 //!   --screenshot FILE     self-test: run the scripted steps, save a PNG, exit
 //!     steps: --click X,Y  --dclick X,Y  --rclick X,Y  --ctrlclick X,Y  --shiftclick X,Y
-//!            --drag X,Y X,Y  --press X,Y  --move X,Y  --release X,Y
+//!            --drag X,Y X,Y  --press X,Y  --move X,Y  --release X,Y  --scroll X,Y LINES
 //!            --key ctrl+shift+n  --type TEXT  --wait FRAMES  --shot FILE
 //!            --select N  --filter TEXT  --deep  --props  --rename  --hidden  --resize W,H
 //!            --do compress|extract|pin|preview|settings|search-inside|pause|resume|network|everywhere
 //!     (--persist makes a scripted run load and save its own settings file)
+//!     (the environment variable BLITZ_BREAK_OPENGL makes OpenGL fail to start,
+//!      to try the other ways of drawing on a computer whose OpenGL is fine)
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod app;
 mod archive;
 mod arcview;
+mod cloud;
 mod dirsize;
+mod draw;
 mod fonts;
 mod fsx;
 mod history;
@@ -67,11 +72,13 @@ fn choose_display_backend() {
     }
 }
 
-fn main() -> eframe::Result {
+fn main() {
     // Started by ssh to put a question to the window that is already open.
     if let Some(code) = remote::askpass_main() {
         std::process::exit(code);
     }
+    let software = draw::software_asked();
+    draw::prepare(software);
     #[cfg(unix)]
     choose_display_backend();
 
@@ -81,7 +88,7 @@ fn main() -> eframe::Result {
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
         match arg.as_str() {
-            "--wayland" => {}
+            "--wayland" | "--software" => {}
             "--bench" => bench = args.next().map(PathBuf::from),
             "--dark" => opts.dark = Some(true),
             "--light" => opts.dark = Some(false),
@@ -131,6 +138,12 @@ fn main() -> eframe::Result {
                     opts.hooks.push(Hook::Drag(from, to));
                 }
             }
+            "--scroll" => {
+                let (pos, lines) = (args.next().and_then(|s| parse_pos(&s)), args.next().and_then(|n| n.parse().ok()));
+                if let (Some(pos), Some(lines)) = (pos, lines) {
+                    opts.hooks.push(Hook::Scroll(pos, lines));
+                }
+            }
             "--key" => {
                 if let Some((modifiers, key)) = args.next().and_then(|s| parse_key(&s)) {
                     opts.hooks.push(Hook::Key(modifiers, key));
@@ -149,7 +162,7 @@ fn main() -> eframe::Result {
 
     if let Some(dir) = bench {
         run_bench(&dir);
-        return Ok(());
+        return;
     }
 
     // One window: if Blitz is already running, give it the folder and leave.
@@ -159,7 +172,7 @@ fn main() -> eframe::Result {
             .is_none_or(|s| s.single_instance);
         if one_window {
             if instance::hand_over(opts.start.as_deref()) {
-                return Ok(());
+                return;
             }
             opts.incoming = instance::listen();
         }
@@ -187,8 +200,12 @@ fn main() -> eframe::Result {
         std::fs::create_dir_all(&data).ok()?;
         Some(data.join("app.ron"))
     });
-    let native = eframe::NativeOptions { viewport, vsync: true, persist_window: remember, persistence_path, ..Default::default() };
-    eframe::run_native(app_id, native, Box::new(move |cc| Ok(Box::new(app::App::new(cc, opts)))))
+    let options = || eframe::NativeOptions { viewport: viewport.clone(), vsync: true, persist_window: remember, persistence_path: persistence_path.clone(), ..Default::default() };
+    // OpenGL, and if this computer has none that starts, the next way of drawing.
+    if let Err(failures) = draw::open(app_id, &options, opts, software) {
+        draw::tell(&failures, selftest);
+        std::process::exit(1);
+    }
 }
 
 /// "X,Y" in points.

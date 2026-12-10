@@ -45,7 +45,7 @@ Main capabilities:
 | WSL2 (through WSLg) | Supported |
 | macOS | Not supported |
 
-The interface is in English.
+The interface is in English. No graphics card is needed: a computer without one, or without a working graphics driver, draws the window on the processor (see [Graphics](#graphics)).
 
 ## Getting started
 
@@ -101,6 +101,7 @@ blitz [FOLDER]
 | `--fresh` | Start with default settings and save nothing. |
 | `--at X,Y`, `--size W,H` | Window position and size, in points. |
 | `--wayland` | Linux: use a native Wayland window (see [Platform notes](#platform-notes)). |
+| `--software` | Draw on the processor and leave the graphics card alone (see [Graphics](#graphics)). |
 | `--bench FOLDER` | Time the directory lister on a folder and exit. |
 
 ## Features
@@ -179,6 +180,7 @@ Scanned documents hold pictures of pages rather than text and cannot be searched
   - Programs and scripts are not run straight from a server: copy them to this computer first.
   - The `ssh` program found on the `PATH` is used; the environment variable `BLITZ_SSH` names another one.
 - Folders of OneDrive, Dropbox, Google Drive, iCloud Drive, Nextcloud, pCloud and MEGA are listed under Cloud when present. On Windows, online-only files carry a cloud badge and are never downloaded just to draw a thumbnail or a preview.
+- **Sync status on Linux.** In a folder that Dropbox, Nextcloud, ownCloud or MEGA keeps in sync, every file and folder carries a small mark: green for up to date, blue while it is being sent or fetched, red when it could not be synced, grey when it is left out of syncing or syncing is paused, and a cloud for a Nextcloud or ownCloud file that is kept online only. With one item selected, the status bar says the same in words. The marks come from the sync program itself, which Blitz asks on the socket that program opens for file managers; it must be running, and the marks follow it within a few seconds. Nothing is asked when none of these programs is running, and only for the rows on screen.
 
 ### System integration
 
@@ -304,6 +306,23 @@ The folder can be moved or copied as a whole, to another disk or a USB stick. On
 
 ## Platform notes
 
+### Graphics
+
+The window is drawn by the graphics card through OpenGL, which any graphics chip of the last fifteen years can do. Where OpenGL does not start, Blitz tries the next way by itself, so that it opens on any computer:
+
+| Order | Windows | Linux |
+| --- | --- | --- |
+| 1 | OpenGL | OpenGL |
+| 2 | Direct3D 12: with a graphics card if there is one, otherwise on the processor (WARP, part of Windows 10 and 11) | Vulkan or OpenGL ES: with a graphics card if there is one, otherwise on the processor (Mesa's lavapipe or llvmpipe) |
+| 3 | | A second start with the graphics card left out: Mesa's OpenGL on the processor |
+
+- **Typical cases:** a Windows PC without a graphics driver (a fresh installation, a virtual machine, some remote desktop sessions) offers only the OpenGL of 1997 and is drawn through Direct3D 12. A Linux desktop without a graphics card already gets OpenGL on the processor from Mesa at the first step; the later steps are for a graphics driver that is installed but broken.
+- **`blitz --software`** skips the graphics card on purpose, for a driver that starts but draws wrongly.
+- **Settings** names what is drawing the window, at the end of the list under Graphics.
+- **When nothing works**, a message box says so and lists what each way answered; this needs a system with neither a working OpenGL nor Direct3D 12 or Vulkan.
+
+A failed step costs a fraction of a second at the start and nothing afterwards.
+
 ### Linux
 
 Blitz runs as an X11 application whenever an X server is available, which includes XWayland on Wayland desktops and WSLg. X11 is what allows a file drag to continue into other applications. `blitz --wayland` gives a native Wayland window instead, without drag-out. Under WSLg, drags reach other Linux applications but not Windows applications.
@@ -319,6 +338,7 @@ Blitz does not change which program opens folders; `packaging/windows/install.ps
 | Path | Contents |
 | --- | --- |
 | `src/main.rs` | Entry point, command line, scripted self-test options |
+| `src/draw.rs` | Opening the window: OpenGL, and the other ways of drawing when it does not start |
 | `src/app.rs` | Application state, actions and keyboard handling |
 | `src/view.rs` | Everything drawn on screen |
 | `src/tab.rs`, `src/loader.rs`, `src/fsx.rs` | Tabs, directory listing, entries and formatting |
@@ -326,6 +346,7 @@ Blitz does not change which program opens folders; `packaging/windows/install.ps
 | `src/index.rs`, `src/dirsize.rs` | Whole-computer index and folder sizes |
 | `src/preview.rs`, `src/thumbs.rs` | Preview pane content and thumbnails |
 | `src/archive.rs`, `src/arcview.rs`, `src/zipedit.rs` | Reading, writing and changing archives, and browsing inside them |
+| `src/cloud.rs` | Sync status of cloud folders on Linux, asked from the Dropbox, Nextcloud, ownCloud and MEGA programs |
 | `src/remote.rs` | Folders on a server: the SFTP protocol over the system's `ssh`, and the copy and delete work there |
 | `src/settings.rs`, `src/keys.rs` | Settings file and keyboard shortcuts |
 | `src/platform.rs`, `src/xdg.rs`, `src/xdnd.rs`, `src/instance.rs` | System integration, the Linux desktop's file types, icons and programs, X11 drag and drop, single-window behaviour |
@@ -339,7 +360,7 @@ Blitz does not change which program opens folders; `packaging/windows/install.ps
 cargo test --release
 ```
 
-The tests cover sorting, matching, search filters, path handling, the settings file, keyboard shortcuts, the undo history file, batch-rename patterns, archives (zip, tar, 7z and rar, including names that try to escape the target folder, passwords, and changing a zip in place), listings inside archives, the whole-computer index and its saved file, folder sizes, file types, programs and theme icons of a Linux desktop, text detection and text search for previews, reading the pages and text of a PDF, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, verification, the holding area, undo and redo), recycle-and-restore, the data handed to other applications during a drag, and the SFTP client against a small server that runs inside the tests (addresses, copies in both directions and within a server, short answers, names that try to leave the target folder, a lost connection, a cancelled copy).
+The tests cover sorting, matching, search filters, path handling, the settings file, keyboard shortcuts, the undo history file, batch-rename patterns, archives (zip, tar, 7z and rar, including names that try to escape the target folder, passwords, and changing a zip in place), listings inside archives, the whole-computer index and its saved file, folder sizes, file types, programs and theme icons of a Linux desktop, text detection and text search for previews, reading the pages and text of a PDF, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, verification, the holding area, undo and redo), recycle-and-restore, the data handed to other applications during a drag, and the SFTP client against a small server that runs inside the tests (addresses, copies in both directions and within a server, short answers, names that try to leave the target folder, a lost connection, a cancelled copy), and the sync status of cloud folders against stand-ins for the Dropbox, Nextcloud and MEGA programs (the three ways of asking, names that try to slip a second request in, a program that stops answering, a folder no program syncs), and the order in which the ways of drawing the window are tried.
 
 The interface can also be driven by script and checked from screenshots; the options are listed at the top of `src/main.rs`.
 
@@ -348,7 +369,6 @@ The interface can also be driven by script and checked from screenshots; the opt
 Not implemented:
 
 - macOS support.
-- Sync status for cloud folders on Linux.
 - Automatic updates.
 - Translations.
 
@@ -362,6 +382,8 @@ Known gaps:
 - Only zip archives can be changed in place, and a zip that is split over several files or carries a program in front of it is refused.
 - The saved search index can be out of date for the first seconds after a start, until the fresh scan has finished.
 - Searching inside an archive only filters the folder on screen.
+- Drawing on the processor through Direct3D 12 is slow: about ten frames a second in a window of normal size on the development machine, against sixty with a graphics card. Mesa's OpenGL on the processor, on Linux, keeps up with a graphics card for this kind of window. The fallback has been tried by making OpenGL fail on purpose, not yet on a computer that really has no graphics driver.
+- Sync status on Linux covers Dropbox, Nextcloud, ownCloud and MEGA. Other ways of reaching a cloud (OneDrive clients, Insync, pCloud, rclone or desktop mounts) show no marks, and search results show none either. The three ways of asking were written from the published sources of those programs and are tested against stand-ins that answer the same way, not yet against the programs themselves.
 - On a server (`sftp://`): no thumbnails, previews, folder sizes, search below the folder or properties; a folder does not refresh by itself when it changes there (F5 does); a copy is not verified after it is made; an archive on a server is fetched and opened by its usual program instead of opening like a folder; and what a program saves after a file was opened from a server stays in the temporary copy. On Windows, files there show the drawn icons, and names that Windows cannot hold (with a backslash, or reserved ones such as `NUL`) are left out of a listing or of a download.
 
 ## Contributing

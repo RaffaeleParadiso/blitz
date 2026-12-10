@@ -336,6 +336,8 @@ pub enum Hook {
     /// One raw pointer step: move, press or release (for pausing mid-drag).
     Pointer { pos: egui::Pos2, pressed: Option<bool> },
     Key(egui::Modifiers, Key),
+    /// Turn the mouse wheel over a position: so many lines, down when positive.
+    Scroll(egui::Pos2, f32),
     Type(String),
     Wait(u32),
     Shot(PathBuf),
@@ -425,6 +427,10 @@ pub struct App {
     pub address_focus: bool,
     pub focus_search: bool,
     pub thumbs: Thumbs,
+    /// Sync status of the files in cloud folders (Linux).
+    pub cloud: crate::cloud::Cloud,
+    /// What draws the window ("OpenGL: ..."), for the settings screen.
+    pub drawn_with: String,
     pub preview: Preview,
     pub band: Option<Band>,
     pub pane: Option<Pane>,
@@ -630,6 +636,8 @@ impl App {
             address_focus: false,
             focus_search: false,
             thumbs: Thumbs::new(),
+            cloud: crate::cloud::Cloud::new(),
+            drawn_with: crate::draw::describe(cc),
             preview: Preview::new(),
             band: None,
             pane: None,
@@ -2442,6 +2450,12 @@ impl App {
                     }
                 }
                 self.inject.push_back(frame(Vec::new(), Default::default()));
+            }
+            Hook::Scroll(pos, lines) => {
+                let none = egui::Modifiers::NONE;
+                self.inject.push_back(frame(vec![Event::PointerMoved(pos)], none));
+                self.inject.push_back(frame(vec![Event::MouseWheel { unit: egui::MouseWheelUnit::Line, delta: egui::vec2(0.0, -lines), modifiers: none }], none));
+                self.inject.push_back(frame(Vec::new(), none));
             }
             Hook::Pointer { pos, pressed } => {
                 let none = egui::Modifiers::NONE;
