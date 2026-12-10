@@ -100,6 +100,65 @@ impl DateStyle {
     }
 }
 
+/// The groups of entries in the sidebar, in the order they are shown.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum SideSection {
+    /// Home, Desktop, Documents and the other folders every account has.
+    Places,
+    Pinned,
+    Drives,
+    /// The other system on the same machine: WSL distros on Windows, the Windows drives inside WSL.
+    Extra,
+    Cloud,
+    Recent,
+    Network,
+}
+
+impl SideSection {
+    pub const ALL: [SideSection; 7] =
+        [SideSection::Places, SideSection::Pinned, SideSection::Drives, SideSection::Extra, SideSection::Cloud, SideSection::Recent, SideSection::Network];
+
+    /// The name used in the settings file.
+    pub fn id(self) -> &'static str {
+        match self {
+            SideSection::Places => "places",
+            SideSection::Pinned => "pinned",
+            SideSection::Drives => "drives",
+            SideSection::Extra => "other_system",
+            SideSection::Cloud => "cloud",
+            SideSection::Recent => "recent",
+            SideSection::Network => "network",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            SideSection::Places => "Places",
+            SideSection::Pinned => "Pinned",
+            SideSection::Drives => {
+                if cfg!(windows) {
+                    "Drives"
+                } else {
+                    "Devices"
+                }
+            }
+            SideSection::Extra => {
+                if cfg!(windows) {
+                    "Linux (WSL)"
+                } else {
+                    "Windows"
+                }
+            }
+            SideSection::Cloud => "Cloud",
+            SideSection::Recent => "Recent",
+            SideSection::Network => "Network",
+        }
+    }
+}
+
+/// How "This PC" (whose path is empty) is written in the settings file.
+const THIS_PC: &str = "this_pc";
+
 #[derive(Clone, PartialEq, Debug)]
 pub enum StartIn {
     Home,
@@ -151,6 +210,13 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// Network places added by the user (shown in the sidebar).
     pub network: Vec<PathBuf>,
+
+    // ---- what the sidebar shows ----
+    /// Sections of the sidebar that are switched off.
+    pub side_sections_off: Vec<SideSection>,
+    /// Entries the sidebar finds by itself (Music, a drive, a WSL distro...)
+    /// that were removed from it. The empty path is "This PC".
+    pub side_removed: Vec<PathBuf>,
 }
 
 impl Default for Settings {
@@ -181,6 +247,8 @@ impl Default for Settings {
             pinned: Vec::new(),
             recent: Vec::new(),
             network: Vec::new(),
+            side_sections_off: Vec::new(),
+            side_removed: Vec::new(),
         }
     }
 }
@@ -316,6 +384,12 @@ impl Settings {
                 "sizes_on" | "sizes_off" if !value.is_empty() => s.set_sizes_in(std::path::Path::new(value), key.trim() == "sizes_on"),
                 "two_panes" => s.split = yes(value),
                 "network" if !value.is_empty() => s.network.push(PathBuf::from(value)),
+                "sidebar_hide_section" => {
+                    if let Some(section) = SideSection::ALL.iter().copied().find(|section| section.id() == value) {
+                        s.show_section(section, false);
+                    }
+                }
+                "sidebar_remove" if !value.is_empty() => s.remove_from_sidebar(std::path::Path::new(if value == THIS_PC { "" } else { value })),
                 key if key.starts_with("key.") => s.keys.apply(&key[4..], value),
                 "icon_size" => {
                     if let Ok(v) = value.parse::<f32>() {
@@ -423,6 +497,16 @@ impl Settings {
         for (folder, shown) in &self.folder_size_rules {
             put(if *shown { "sizes_on" } else { "sizes_off" }, folder.to_string_lossy().into_owned());
         }
+        if !self.side_sections_off.is_empty() || !self.side_removed.is_empty() {
+            out.push_str("\n# --- sidebar: sections switched off (places, pinned, drives, other_system, cloud, recent, network) and entries removed ---\n");
+            for section in &self.side_sections_off {
+                out.push_str(&format!("sidebar_hide_section = {}\n", section.id()));
+            }
+            for entry in &self.side_removed {
+                let text = if entry.as_os_str().is_empty() { THIS_PC.to_string() } else { entry.to_string_lossy().into_owned() };
+                out.push_str(&format!("sidebar_remove = {text}\n"));
+            }
+        }
         let changed_keys = self.keys.changed_lines();
         if !changed_keys.is_empty() {
             out.push_str("\n# --- keyboard shortcuts changed from the defaults (key.<command> = Ctrl+Shift+N, F5 ...) ---\n");
@@ -465,6 +549,53 @@ impl Settings {
             self.pinned.retain(|p| p != folder);
         } else if !folder.as_os_str().is_empty() {
             self.pinned.push(folder.to_path_buf());
+        }
+    }
+
+    /// Moves a pinned folder one place up or down its list (the ends stay put).
+    pub fn move_pin(&mut self, folder: &std::path::Path, up: bool) {
+        let Some(at) = self.pinned.iter().position(|p| p == folder) else { return };
+        let to = if up { at.checked_sub(1) } else { Some(at + 1).filter(|&next| next < self.pinned.len()) };
+        if let Some(to) = to {
+            self.pinned.swap(at, to);
+        }
+    }
+
+    /// Drops one folder from "Recent", or all of them. A folder comes back when it is visited again.
+    pub fn forget_recent(&mut self, folder: Option<&std::path::Path>) {
+        match folder {
+            Some(folder) => self.recent.retain(|p| p != folder),
+            None => self.recent.clear(),
+        }
+    }
+
+    pub fn section_shown(&self, section: SideSection) -> bool {
+        !self.side_sections_off.contains(&section)
+    }
+
+    pub fn show_section(&mut self, section: SideSection, shown: bool) {
+        self.side_sections_off.retain(|s| *s != section);
+        if !shown {
+            self.side_sections_off.push(section);
+        }
+    }
+
+    /// Whether an entry the sidebar finds by itself was removed from it.
+    pub fn removed_from_sidebar(&self, entry: &std::path::Path) -> bool {
+        self.side_removed.iter().any(|p| p == entry)
+    }
+
+    pub fn remove_from_sidebar(&mut self, entry: &std::path::Path) {
+        if !self.removed_from_sidebar(entry) {
+            self.side_removed.push(entry.to_path_buf());
+        }
+    }
+
+    /// Puts one removed entry back, or all of them.
+    pub fn restore_to_sidebar(&mut self, entry: Option<&std::path::Path>) {
+        match entry {
+            Some(entry) => self.side_removed.retain(|p| p != entry),
+            None => self.side_removed.clear(),
         }
     }
 }
@@ -541,8 +672,57 @@ mod tests {
             pinned: vec![PathBuf::from("/a b/c"), PathBuf::from("/d")],
             recent: vec![PathBuf::from("/r1")],
             network: vec![PathBuf::from("//server/share")],
+            side_sections_off: vec![SideSection::Recent, SideSection::Extra],
+            side_removed: vec![PathBuf::from("/home/me/Music"), PathBuf::new()],
         };
         assert_eq!(Settings::parse(&s.to_text()), s);
+    }
+
+    #[test]
+    fn sidebar_choices() {
+        use std::path::Path;
+        let mut s = Settings::default();
+        assert!(SideSection::ALL.iter().all(|&section| s.section_shown(section)));
+
+        // Sections switch off and back on without piling up lines.
+        s.show_section(SideSection::Cloud, false);
+        s.show_section(SideSection::Cloud, false);
+        assert!(!s.section_shown(SideSection::Cloud) && s.section_shown(SideSection::Drives));
+        assert_eq!(s.side_sections_off.len(), 1);
+        s.show_section(SideSection::Cloud, true);
+        assert!(s.section_shown(SideSection::Cloud) && s.side_sections_off.is_empty());
+
+        // Removing an entry twice keeps one line; "This PC" (the empty path) can go too.
+        let music = Path::new("/home/me/Music");
+        s.remove_from_sidebar(music);
+        s.remove_from_sidebar(music);
+        s.remove_from_sidebar(Path::new(""));
+        assert!(s.removed_from_sidebar(music) && s.removed_from_sidebar(Path::new("")));
+        assert_eq!(s.side_removed.len(), 2);
+        assert_eq!(Settings::parse(&s.to_text()).side_removed, s.side_removed);
+        s.restore_to_sidebar(Some(music));
+        assert!(!s.removed_from_sidebar(music) && s.removed_from_sidebar(Path::new("")));
+        s.restore_to_sidebar(None);
+        assert!(s.side_removed.is_empty());
+
+        // Pins move one place at a time and stop at the ends.
+        for folder in ["/a", "/b", "/c"] {
+            s.toggle_pin(Path::new(folder));
+        }
+        s.move_pin(Path::new("/c"), true);
+        s.move_pin(Path::new("/a"), true);
+        s.move_pin(Path::new("/b"), false);
+        s.move_pin(Path::new("/nowhere"), true);
+        assert_eq!(s.pinned, [PathBuf::from("/a"), PathBuf::from("/c"), PathBuf::from("/b")]);
+
+        // Recent folders can be dropped one by one or all together.
+        for folder in ["/r1", "/r2", "/r3"] {
+            s.visited(Path::new(folder));
+        }
+        s.forget_recent(Some(Path::new("/r2")));
+        assert_eq!(s.recent, [PathBuf::from("/r3"), PathBuf::from("/r1")]);
+        s.forget_recent(None);
+        assert!(s.recent.is_empty());
     }
 
     #[test]

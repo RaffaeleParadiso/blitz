@@ -146,6 +146,16 @@ pub enum Action {
     /// Opens the settings file (false) or its folder (true) outside the app.
     RevealSettings(bool),
     TogglePin(PathBuf),
+    /// Pin the folder typed into the settings screen.
+    PinTyped,
+    /// Move a pinned folder up (true) or down its list.
+    MovePin(PathBuf, bool),
+    /// Take an entry the sidebar finds by itself (Music, a drive...) out of it.
+    SidebarRemove(PathBuf),
+    /// Show or hide a whole section of the sidebar.
+    SidebarSection(crate::settings::SideSection, bool),
+    /// Drop one folder from "Recent", or all of them.
+    ForgetRecent(Option<PathBuf>),
     SearchEverywhere,
     ToggleSplit,
     /// Switch folder sizes for the folder on screen, and remember it for that folder.
@@ -358,6 +368,8 @@ pub struct App {
     saved_settings: String,
     /// The start-folder text being edited in the settings screen.
     pub start_folder_text: String,
+    /// The folder being typed into "Add a folder" in the settings screen.
+    pub pin_text: String,
 
     pub side: Sidebar,
     side_tx: Sender<SidebarMsg>,
@@ -449,6 +461,9 @@ pub fn bulk_id(field: u8) -> Id {
 pub fn network_id() -> Id {
     Id::new("blitz-network")
 }
+pub fn pin_field_id() -> Id {
+    Id::new("blitz-pin-folder")
+}
 pub fn rename_id() -> Id {
     Id::new("blitz-rename")
 }
@@ -456,7 +471,7 @@ pub fn rename_id() -> Id {
 /// The ids of every text field in the app. Keyboard focus is only ever left
 /// on one of these; anything else is driven by shortcuts.
 pub fn is_text_id(id: Id) -> bool {
-    id == address_id() || id == search_id() || id == rename_id() || id == start_folder_id() || id == network_id() || (0..3).any(|f| id == bulk_id(f))
+    id == address_id() || id == search_id() || id == rename_id() || id == start_folder_id() || id == network_id() || id == pin_field_id() || (0..3).any(|f| id == bulk_id(f))
 }
 
 /// Applies the look-and-feel settings: theme, accent colour, interface size, date style.
@@ -539,6 +554,7 @@ impl App {
             settings_path,
             saved_settings,
             start_folder_text,
+            pin_text: String::new(),
             side: Sidebar::default(),
             side_tx,
             side_rx,
@@ -1589,6 +1605,37 @@ impl App {
             }
             Action::TogglePin(folder) => {
                 self.settings.toggle_pin(&folder);
+                // A folder pinned on purpose shows even if "Pinned" had been switched off.
+                if self.settings.is_pinned(&folder) {
+                    self.settings.show_section(crate::settings::SideSection::Pinned, true);
+                }
+                self.save_settings();
+            }
+            Action::PinTyped => {
+                let folder = platform::normalize_input(&self.pin_text);
+                self.pin_text.clear();
+                if !folder.as_os_str().is_empty() && !self.settings.is_pinned(&folder) {
+                    self.apply(Action::TogglePin(folder), ctx);
+                }
+            }
+            Action::MovePin(folder, up) => {
+                self.settings.move_pin(&folder, up);
+                self.save_settings();
+            }
+            Action::SidebarRemove(entry) => {
+                self.settings.remove_from_sidebar(&entry);
+                self.save_settings();
+                self.say("Removed from the sidebar  ·  Settings can bring it back");
+            }
+            Action::SidebarSection(section, shown) => {
+                self.settings.show_section(section, shown);
+                self.save_settings();
+                if !shown {
+                    self.say(format!("“{}” is hidden in the sidebar  ·  Settings can bring it back", section.title()));
+                }
+            }
+            Action::ForgetRecent(folder) => {
+                self.settings.forget_recent(folder.as_deref());
                 self.save_settings();
             }
             Action::Extract => {

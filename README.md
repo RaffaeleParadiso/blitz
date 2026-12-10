@@ -44,6 +44,7 @@ Tabs, back / forward / up with history, breadcrumb address bar (click to type a 
 - **Even "delete permanently" can be undone for a while.** Shift+Del skips the recycle bin, but the items (and any file you chose to replace) wait in a private holding folder for 10 minutes or until Blitz closes, whichever comes first; then they are erased. This only works for files on the same drive as your user profile. On other drives a permanent delete is immediate and final, and Blitz says so.
 - **Preview pane.** Space (or Alt+P) opens a side pane showing the selected file: a large picture for images, videos and PDFs, the beginning of a text file, or how many items a folder holds.
 - **Pinned and recent folders.** Right-click any folder and choose "Pin to sidebar"; the folders you visited last are listed under Recent.
+- **A sidebar you decide.** Right-click any sidebar entry to remove it (Music, a drive, a cloud folder, a recent folder...), and right-click the title of a section to hide the whole section. Pinned folders can be moved up and down. The Sidebar part of the settings switches sections on and off, adds a folder by its path, reorders the pinned ones and brings back whatever was removed.
 - **Real file icons and "Open with"** (Windows). Each file type shows its own system icon, and the right-click menu offers the system's "Open with" chooser. For a folder, "Open with" lists File Explorer and the programs that have added themselves to the folder menu of Windows (an editor, Git Bash, a terminal and so on); the list is read when Blitz starts. On Linux the drawn icons are used.
 - **Archives open like folders.** Double-click a zip, tar, tar.gz / tgz, 7z or rar file to look inside: open a file straight from it, copy items out (Ctrl+C then paste, drag onto a folder, or F6 to the other pane), or extract just the selection. Archives are read-only: nothing inside can be renamed, deleted or added. "Extract here" still unpacks a whole archive into a new folder and "Compress to zip" packs the selection; both can be undone. 7z is read by Blitz itself (LZMA, LZMA2, BZip2 and PPMd; no passwords). Rar needs a program that can read it: WinRAR or 7-Zip on Windows, `unrar` or `7z` on Linux.
 - **Rename many at once.** Select several items and press F2: type a pattern such as `Trip {n:3}` (`{name}` is the old name, `{n}` a running number), optionally with find and replace, and check the preview before applying. One Ctrl+Z undoes the whole batch.
@@ -61,7 +62,7 @@ Tabs, back / forward / up with history, breadcrumb address bar (click to type a 
 
 ## Settings
 
-Press Ctrl+, (or the gear button) for the settings screen: theme, accent colour, row height, interface size, date format, the start folder, folder sizes, hidden files, recycle-bin confirmation, how long a permanent delete stays undoable, the one-window behaviour, and the keyboard shortcuts. Changes apply immediately.
+Press Ctrl+, (or the gear button) for the settings screen: theme, accent colour, row height, interface size, date format, the start folder, folder sizes, hidden files, recycle-bin confirmation, how long a permanent delete stays undoable, the one-window behaviour, what the sidebar shows, and the keyboard shortcuts. Changes apply immediately.
 
 Everything is stored in one plain-text file that you can also edit by hand (then use "Reload from file" in the settings screen, or restart):
 
@@ -86,6 +87,9 @@ sizes_on = D:\Projects
 sizes_off = C:\Windows
 two_panes = on
 network = \\nas\media
+# sidebar: a section switched off, and an entry taken out of it
+sidebar_hide_section = recent
+sidebar_remove = C:\Users\me\Music
 # only shortcuts that differ from the defaults are written
 key.new_tab = Ctrl+T, Ctrl+Shift+U
 ```

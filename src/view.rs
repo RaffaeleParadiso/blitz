@@ -14,14 +14,14 @@ use eframe::egui::{
     TextEdit, TextStyle, Theme, TopBottomPanel, Ui, Vec2, pos2, vec2,
 };
 
-use crate::app::{Action, App, Band, Dialog, DragState, Pal, address_id, bulk_id, network_id, rename_id, search_id, start_folder_id, text_focused};
+use crate::app::{Action, App, Band, Dialog, DragState, Pal, address_id, bulk_id, network_id, pin_field_id, rename_id, search_id, start_folder_id, text_focused};
 use crate::keys::Command;
 use crate::fsx::{self, SortKey};
 use crate::icons::{self, Glyph};
 use crate::ops::Clash;
 use crate::platform::{self, Place, PlaceIcon};
 use crate::preview::{Content, Subject};
-use crate::settings::{ACCENTS, DateStyle, Density, Settings, StartIn, ThemeChoice, ViewMode};
+use crate::settings::{ACCENTS, DateStyle, Density, Settings, SideSection, StartIn, ThemeChoice, ViewMode};
 use crate::tab::{Rename, Tab};
 use crate::thumbs;
 
@@ -500,40 +500,85 @@ fn search_box(app: &mut App, ui: &mut Ui, pal: &Pal, width: f32, actions: &mut V
 // Sidebar
 // ---------------------------------------------------------------------------
 
+/// Where a sidebar entry comes from, which decides what its menu offers.
+#[derive(Clone, Copy, PartialEq)]
+enum SideKind {
+    /// Found by Blitz itself: known folders, drives, the other system, cloud folders, mounted shares.
+    Found,
+    Pinned,
+    Recent,
+    /// A network place the user added.
+    Network,
+}
+
+/// One line of a sidebar menu.
+fn side_item(ui: &mut Ui, label: &str, actions: &mut Vec<Action>, action: Action) {
+    if ui.button(label).clicked() {
+        actions.push(action);
+        ui.close();
+    }
+}
+
 fn sidebar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
     let current = app.tab().path.clone();
     let in_search = app.tab().search.is_some();
     let drag = &mut app.drag;
-    let pins = &app.settings.pinned;
-    let saved_network = &app.settings.network;
+    let settings = &app.settings;
+    let pins = &settings.pinned;
+    let saved_network = &settings.network;
+    // What Blitz finds by itself, minus the entries taken out of the sidebar.
+    let kept = |found: &[Place]| -> Vec<Place> { found.iter().filter(|p| !settings.removed_from_sidebar(&p.path)).cloned().collect() };
     // Saved network places, then shares the system has mounted.
     let mut network: Vec<Place> = saved_network.iter().map(|p| Place { label: platform::display_name(p), path: p.clone(), icon: PlaceIcon::Network }).collect();
-    network.extend(app.side.mounted.iter().filter(|m| !saved_network.contains(&m.path)).cloned());
-    let as_places = |folders: &[PathBuf]| -> Vec<Place> {
-        folders.iter().map(|p| Place { label: platform::display_name(p), path: p.clone(), icon: PlaceIcon::Folder }).collect()
-    };
-    let pinned = as_places(pins);
-    let recent: Vec<PathBuf> = app.settings.recent.iter().filter(|p| !pins.contains(p) && **p != current).cloned().collect();
-    let recent = as_places(&recent);
+    network.extend(kept(&app.side.mounted).into_iter().filter(|m| !saved_network.contains(&m.path)));
+    let folder = |p: &PathBuf| Place { label: platform::display_name(p), path: p.clone(), icon: PlaceIcon::Folder };
+    // A pinned folder that is also a known place keeps that place's name and icon.
+    let pinned: Vec<Place> = pins.iter().map(|p| app.side.places.iter().find(|known| known.path == *p).cloned().unwrap_or_else(|| folder(p))).collect();
+    let recent: Vec<Place> = settings.recent.iter().filter(|p| !pins.contains(p) && **p != current).map(folder).collect();
+    let groups = [
+        (SideSection::Places, kept(&app.side.places)),
+        (SideSection::Pinned, pinned),
+        (SideSection::Drives, kept(&app.side.drives)),
+        (SideSection::Extra, kept(&app.side.extra)),
+        (SideSection::Cloud, kept(&app.side.cloud)),
+        (SideSection::Recent, recent),
+        (SideSection::Network, network),
+    ];
     ScrollArea::vertical().id_salt("sidebar-scroll").auto_shrink([false, false]).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 1.0;
         ui.add_space(8.0);
-        let mut section = |ui: &mut Ui, title: Option<&str>, places: &[Place]| {
-            if places.is_empty() {
-                return;
+        for (section, places) in &groups {
+            let section = *section;
+            if places.is_empty() || !settings.section_shown(section) {
+                continue;
             }
-            if let Some(title) = title {
+            // The first group (Home, Desktop...) needs no title.
+            if section != SideSection::Places {
                 ui.add_space(10.0);
-                let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::hover());
+                let (r, header) = ui.allocate_exact_size(vec2(ui.available_width(), 20.0), Sense::click());
                 ui.painter().text(
                     pos2(r.left() + 16.0, r.center().y),
                     Align2::LEFT_CENTER,
-                    title.to_uppercase(),
+                    section.title().to_uppercase(),
                     FontId::proportional(10.5),
                     pal.faint.lerp_to_gamma(pal.dim, 0.5),
                 );
+                header.context_menu(|ui| {
+                    if section == SideSection::Recent {
+                        side_item(ui, "Clear the list", actions, Action::ForgetRecent(None));
+                    }
+                    side_item(ui, "Hide this section", actions, Action::SidebarSection(section, false));
+                    ui.separator();
+                    side_item(ui, "Sidebar settings…", actions, Action::OpenSettings);
+                });
             }
-            for place in places {
+            for (index, place) in places.iter().enumerate() {
+                let kind = match section {
+                    SideSection::Pinned => SideKind::Pinned,
+                    SideSection::Recent => SideKind::Recent,
+                    SideSection::Network if saved_network.contains(&place.path) => SideKind::Network,
+                    _ => SideKind::Found,
+                };
                 let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
                 let r = Rect::from_min_max(pos2(r.left() + 6.0, r.top()), pos2(r.right() - 7.0, r.bottom()));
                 let here = !in_search && place.path == current;
@@ -556,46 +601,63 @@ fn sidebar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
                 } else if resp.middle_clicked() {
                     actions.push(Action::NewTabAt(place.path.clone()));
                 }
-                if !place.path.as_os_str().is_empty() {
-                    resp.context_menu(|ui| {
-                        if ui.button("Open in new tab").clicked() {
-                            actions.push(Action::NewTabAt(place.path.clone()));
-                            ui.close();
+                // "This PC" has no path of its own: it cannot open in a tab or be pinned, only removed.
+                let real = !place.path.as_os_str().is_empty();
+                resp.context_menu(|ui| {
+                    let path = place.path.clone();
+                    if real {
+                        side_item(ui, "Open in new tab", actions, Action::NewTabAt(path.clone()));
+                    }
+                    match kind {
+                        SideKind::Pinned => {
+                            if index > 0 {
+                                side_item(ui, "Move up", actions, Action::MovePin(path.clone(), true));
+                            }
+                            if index + 1 < places.len() {
+                                side_item(ui, "Move down", actions, Action::MovePin(path.clone(), false));
+                            }
+                            side_item(ui, "Remove from sidebar", actions, Action::TogglePin(path));
                         }
-                        if saved_network.contains(&place.path) && ui.button("Remove from sidebar").clicked() {
-                            actions.push(Action::RemoveNetwork(place.path.clone()));
-                            ui.close();
+                        SideKind::Recent => {
+                            side_item(ui, "Pin to sidebar", actions, Action::TogglePin(path.clone()));
+                            side_item(ui, "Remove from Recent", actions, Action::ForgetRecent(Some(path)));
                         }
-                        let label = if pins.contains(&place.path) { "Unpin" } else { "Pin to sidebar" };
-                        if ui.button(label).clicked() {
-                            actions.push(Action::TogglePin(place.path.clone()));
-                            ui.close();
+                        SideKind::Found | SideKind::Network => {
+                            if real && !pins.contains(&path) {
+                                side_item(ui, "Pin to sidebar", actions, Action::TogglePin(path.clone()));
+                            }
+                            let remove = if kind == SideKind::Network { Action::RemoveNetwork(path) } else { Action::SidebarRemove(path) };
+                            side_item(ui, "Remove from sidebar", actions, remove);
                         }
-                    });
+                    }
+                    ui.separator();
+                    side_item(ui, "Sidebar settings…", actions, Action::OpenSettings);
+                });
+                if real {
                     resp.on_hover_text(place.path.to_string_lossy());
                 }
             }
-        };
-        section(ui, None, &app.side.places);
-        section(ui, Some("Pinned"), &pinned);
-        section(ui, Some(if cfg!(windows) { "Drives" } else { "Devices" }), &app.side.drives);
-        section(ui, Some(app.side.extra_title), &app.side.extra);
-        section(ui, Some("Cloud"), &app.side.cloud);
-        section(ui, Some("Recent"), &recent);
-        section(ui, Some("Network"), &network);
-        // Last, so the closure above is done borrowing the action list.
-        ui.add_space(2.0);
-        let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
-        let r = Rect::from_min_max(pos2(r.left() + 6.0, r.top()), pos2(r.right() - 7.0, r.bottom()));
-        if resp.hovered() {
-            ui.painter().rect_filled(r, 6.0, pal.hover);
         }
-        icons::glyph(ui.painter(), Glyph::Plus, icons::centered(Rect::from_min_size(pos2(r.left() + 8.0, r.top()), vec2(18.0, r.height())), 12.0), pal.dim);
-        text_in(ui.painter(), Rect::from_min_max(pos2(r.left() + 34.0, r.top()), pos2(r.right() - 6.0, r.bottom())), "Add network place…", FontId::proportional(12.5), pal.dim, false);
-        if resp.clicked() {
-            actions.push(Action::AddNetwork);
+        if settings.section_shown(SideSection::Network) {
+            ui.add_space(2.0);
+            let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 26.0), Sense::click());
+            let r = Rect::from_min_max(pos2(r.left() + 6.0, r.top()), pos2(r.right() - 7.0, r.bottom()));
+            if resp.hovered() {
+                ui.painter().rect_filled(r, 6.0, pal.hover);
+            }
+            icons::glyph(ui.painter(), Glyph::Plus, icons::centered(Rect::from_min_size(pos2(r.left() + 8.0, r.top()), vec2(18.0, r.height())), 12.0), pal.dim);
+            text_in(ui.painter(), Rect::from_min_max(pos2(r.left() + 34.0, r.top()), pos2(r.right() - 6.0, r.bottom())), "Add network place…", FontId::proportional(12.5), pal.dim, false);
+            if resp.clicked() {
+                actions.push(Action::AddNetwork);
+            }
         }
         ui.add_space(8.0);
+        // The empty space below the entries leads to the settings too.
+        let rest = ui.clip_rect().bottom() - ui.cursor().top();
+        if rest > 12.0 {
+            let (_, empty) = ui.allocate_exact_size(vec2(ui.available_width(), rest), Sense::click());
+            empty.context_menu(|ui| side_item(ui, "Sidebar settings…", actions, Action::OpenSettings));
+        }
     });
 }
 
@@ -1479,7 +1541,7 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
         ui.spacing_mut().item_spacing.y = 8.0;
         match dialog {
             Dialog::Settings => {
-                let parts = SettingsParts { settings: &mut app.settings, start_folder: &mut app.start_folder_text, file: app.settings_path.as_deref(), capturing: app.capturing };
+                let parts = SettingsParts { settings: &mut app.settings, start_folder: &mut app.start_folder_text, pin_text: &mut app.pin_text, file: app.settings_path.as_deref(), capturing: app.capturing };
                 settings_screen(parts, ui, ctx, pal, actions, enter);
             }
             Dialog::ConfirmDelete { paths, permanent } => {
@@ -1713,6 +1775,8 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
 struct SettingsParts<'a> {
     settings: &'a mut Settings,
     start_folder: &'a mut String,
+    /// The folder being typed to pin it to the sidebar.
+    pin_text: &'a mut String,
     file: Option<&'a Path>,
     /// The command whose shortcut is waiting for a key press.
     capturing: Option<Command>,
@@ -1731,7 +1795,9 @@ fn choice<T: PartialEq + Copy>(ui: &mut Ui, value: &mut T, options: &[(&str, T)]
 }
 
 fn settings_screen(parts: SettingsParts<'_>, ui: &mut Ui, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>, enter: bool) {
-    let SettingsParts { settings: s, start_folder, file, capturing } = parts;
+    let SettingsParts { settings: s, start_folder, pin_text, file, capturing } = parts;
+    // Enter in the "add a folder" field adds the folder; it must not also close the screen.
+    let mut pin_enter = false;
     ui.set_width(540.0);
     ui.heading("Settings");
     let mut changed = false;
@@ -1841,21 +1907,84 @@ fn settings_screen(parts: SettingsParts<'_>, ui: &mut Ui, ctx: &Context, pal: &P
             ui.end_row();
         });
 
-        if !s.pinned.is_empty() {
-            heading(ui, "Pinned folders");
-            let mut unpin = None;
-            for folder in &s.pinned {
+        heading(ui, "Sidebar");
+        ui.colored_label(pal.dim, "Right-click an entry in the sidebar to remove it, or the title of a section to hide the whole section. Whatever was removed can be brought back here.");
+        egui::Grid::new("settings-sidebar").num_columns(2).spacing(vec2(22.0, 10.0)).show(ui, |ui| {
+            ui.label("Sections");
+            ui.vertical(|ui| {
+                for row in SideSection::ALL.chunks(4) {
+                    ui.horizontal(|ui| {
+                        for &section in row {
+                            let mut shown = s.section_shown(section);
+                            if ui.checkbox(&mut shown, section.title()).changed() {
+                                s.show_section(section, shown);
+                                changed = true;
+                            }
+                        }
+                    });
+                }
+            });
+            ui.end_row();
+
+            ui.label("Pinned folders");
+            ui.vertical(|ui| {
+                // What to do with which pin: move up, move down or remove.
+                let mut edit: Option<(PathBuf, Option<bool>)> = None;
+                let count = s.pinned.len();
+                for (index, folder) in s.pinned.iter().enumerate() {
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(index > 0, Button::new("Up").small()).clicked() {
+                            edit = Some((folder.clone(), Some(true)));
+                        }
+                        if ui.add_enabled(index + 1 < count, Button::new("Down").small()).clicked() {
+                            edit = Some((folder.clone(), Some(false)));
+                        }
+                        if ui.small_button("Remove").clicked() {
+                            edit = Some((folder.clone(), None));
+                        }
+                        ui.add(egui::Label::new(folder.to_string_lossy()).truncate());
+                    });
+                }
+                match edit {
+                    Some((folder, Some(up))) => actions.push(Action::MovePin(folder, up)),
+                    Some((folder, None)) => actions.push(Action::TogglePin(folder)),
+                    None => {}
+                }
                 ui.horizontal(|ui| {
-                    if ui.small_button("Unpin").clicked() {
-                        unpin = Some(folder.clone());
+                    let field = TextEdit::singleline(pin_text).id(pin_field_id()).hint_text("Path of a folder to add").desired_width(300.0);
+                    pin_enter = ui.add(field).lost_focus() && enter;
+                    if (ui.button("Add").clicked() || pin_enter) && !pin_text.trim().is_empty() {
+                        actions.push(Action::PinTyped);
                     }
-                    ui.label(folder.to_string_lossy());
                 });
+            });
+            ui.end_row();
+
+            if !s.side_removed.is_empty() {
+                ui.label("Removed entries");
+                ui.vertical(|ui| {
+                    // The entry to put back; the inner None stands for all of them.
+                    let mut restore: Option<Option<PathBuf>> = None;
+                    for entry in &s.side_removed {
+                        ui.horizontal(|ui| {
+                            if ui.small_button("Restore").clicked() {
+                                restore = Some(Some(entry.clone()));
+                            }
+                            let name = if entry.as_os_str().is_empty() { platform::ROOT_LABEL.to_string() } else { entry.to_string_lossy().into_owned() };
+                            ui.add(egui::Label::new(name).truncate());
+                        });
+                    }
+                    if s.side_removed.len() > 1 && ui.small_button("Restore all").clicked() {
+                        restore = Some(None);
+                    }
+                    if let Some(which) = restore {
+                        s.restore_to_sidebar(which.as_deref());
+                        changed = true;
+                    }
+                });
+                ui.end_row();
             }
-            if let Some(folder) = unpin {
-                actions.push(Action::TogglePin(folder));
-            }
-        }
+        });
 
         heading(ui, "Keyboard shortcuts");
         ui.colored_label(pal.dim, "Change replaces a shortcut, Add gives the command a second one. Copy, cut and paste always stay on Ctrl+C, X and V.");
@@ -1910,7 +2039,7 @@ fn settings_screen(parts: SettingsParts<'_>, ui: &mut Ui, ctx: &Context, pal: &P
     });
 
     button_row(ui, |ui| {
-        if ui.button("Close").clicked() || (enter && capturing.is_none() && !ui.memory(|m| m.has_focus(start_folder_id()))) {
+        if ui.button("Close").clicked() || (enter && capturing.is_none() && !pin_enter && !ui.memory(|m| m.has_focus(start_folder_id()) || m.has_focus(pin_field_id()))) {
             actions.push(Action::CloseDialog);
         }
         if ui.button("Reset to defaults").clicked() {
