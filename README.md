@@ -110,6 +110,8 @@ Blitz\
 
 The folder can be moved or copied as a whole, to another disk or a USB stick. Without a `settings.conf` beside the program, the usual locations are used. Only short-lived working files (a file opened straight from an archive, for example) still go to the system's temporary folder.
 
+`packaging/portable/assemble.ps1` puts such a folder together, or updates one, without touching the settings in it: the Windows program, the Linux program in a `linux` subfolder with its own settings, the install scripts and a README for whoever receives the folder. See `packaging/README.md`.
+
 ## Installing
 
 `packaging/` holds per-user install and uninstall scripts for Windows (PowerShell, plus an Inno Setup script for a regular `setup.exe`) and Linux (shell script and menu entry); see `packaging/README.md`. They copy the one program file and add a menu entry, without administrator rights. There are no automatic updates.

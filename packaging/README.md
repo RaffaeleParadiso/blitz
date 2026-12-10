@@ -11,6 +11,8 @@ Blitz is one program file with no data files, so installing it means copying tha
 | `blitz.svg` | The icon for Linux menus: an amber folder with a lightning bolt |
 | `windows/blitz.ico` | The same icon for Windows. The build puts it into `blitz.exe`, and the window shows it on both systems |
 | `windows/make-icon.py` | Draws `blitz.ico` again after a change to the drawing (needs Python with Pillow) |
+| `portable/assemble.ps1` | Puts together a folder to carry around: both programs, the installers and a README (section 5) |
+| `portable/README.txt`, `portable/install.cmd` | What that folder gets: its README, and a double-click starter for `install.ps1` |
 
 ## 1. Build the program
 
@@ -64,7 +66,7 @@ On Windows 11 the entry shows up in the full right-click menu ("Show more option
 
 If Blitz is running, the script says so and stops before changing anything. Close Blitz and run it again. Running the script again later with a newer `blitz.exe` is how you update.
 
-`blitz.exe` carries no icon of its own (the window icon is drawn by the program), so the shortcuts and the menu entry show the standard program icon.
+The shortcuts and the menu entry show the icon that the build puts into `blitz.exe`.
 
 ### Making Blitz open folders (`-DefaultFolderHandler`)
 
@@ -182,3 +184,33 @@ cargo deb
 ```
 
 The package appears in `target/debian/`. The desktop file is used as it is: its `Exec=blitz %f` line works because the package puts `blitz` in `/usr/bin`. cargo-deb also expects a `license` (or `license-file`) entry in the `[package]` section, which `Cargo.toml` does not have yet.
+
+## 5. A folder to carry around
+
+Blitz keeps everything beside itself when a `settings.conf` lies next to the program (see "Everything in one folder" in the main README). `portable/assemble.ps1` builds such a folder for both systems, or updates an existing one:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\portable\assemble.ps1 -LinuxBinary \wsl.localhost\Ubuntu\home\me\.cache\blitz-target\release\blitz
+```
+
+| Option | Effect |
+| --- | --- |
+| `-Folder <folder>` | The folder to fill. Default: `Blitz` on the desktop. |
+| `-Exe <file>` | The Windows program. Default: `target\release\blitz.exe` of this repository. |
+| `-LinuxBinary <file>` | The Linux program. Without it, the one already in the folder is left as it is. |
+
+What the folder holds afterwards:
+
+| File | What it is |
+| --- | --- |
+| `blitz.exe`, `settings.conf`, `data\` | Blitz for Windows with its settings |
+| `linux/blitz`, `linux/settings.conf`, `linux/data/` | Blitz for Linux with its own settings (folders are named differently there, so the two cannot share pins and recents) |
+| `install.cmd`, `install.ps1`, `uninstall.ps1` | The Windows installer; `install.cmd` is `install.ps1` for a double-click, and takes the `blitz.exe` next to it |
+| `linux/install.sh`, `linux/uninstall.sh`, `linux/blitz.desktop`, `blitz.svg` | The Linux installer, which takes the `blitz` next to it |
+| `README.txt` | What the folder is and how to use it |
+
+Settings and data already in the folder are never overwritten; an empty `settings.conf` is created where one is missing. The script stops before changing anything if Blitz is running from the folder. The shell scripts are written with Linux line ends whatever the checkout has.
+
+A file copied through Windows loses its "executable" mark, so on Linux the first step is `chmod +x linux/blitz`. The Linux program needs the C library of the system it was built on, or a newer one: built on Ubuntu 24.04 it needs glibc 2.39.
+
+There is no macOS program: Blitz has not been ported to it.
