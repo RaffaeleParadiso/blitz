@@ -15,7 +15,7 @@ use eframe::egui::{
 };
 
 use crate::app::{
-    Action, App, Band, Dialog, DragState, Pal, address_id, bulk_id, network_id, pin_field_id, preview_find_id, preview_page_id, rename_id, search_id,
+    Action, App, Band, Dialog, DragState, Pal, address_id, bulk_id, network_id, password_id, pin_field_id, preview_find_id, preview_page_id, rename_id, search_id,
     start_folder_id, text_focused,
 };
 use crate::keys::Command;
@@ -682,6 +682,8 @@ fn sidebar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
 /// What the index of the whole computer is doing, for the status bar.
 fn index_note(index: &crate::index::Index) -> Option<String> {
     match index.status() {
+        // With the index of the last run at hand, searches are answered while the disks are read again.
+        crate::index::Status::Building { seen } if index.built() => Some(format!("results from the saved index  ·  reading the disks again… {} names so far", fsx::fmt_count(seen))),
         crate::index::Status::Building { seen } => Some(format!("reading the disks… {} names so far", fsx::fmt_count(seen))),
         crate::index::Status::Ready { entries, took } => Some(format!("{} names indexed in {}", fsx::fmt_count(entries), fsx::fmt_duration(took))),
         crate::index::Status::Empty => None,
@@ -983,7 +985,7 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>, t
     let icon = app.settings.icon_size;
     let row_h = app.settings.density.row_height();
     // Real file-type icons come from the system; elsewhere the drawn ones are used.
-    let system_icons = cfg!(windows) && app.settings.system_icons;
+    let system_icons = app.settings.system_icons;
     let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
     let (header_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
@@ -1324,11 +1326,10 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>, t
         }
     });
     tab.scroll_offset = out.state.offset.y;
-    // Folder sizes that were already known: write them into the rows.
-    for (index, size) in sized {
-        let e = &mut tab.entries[index];
-        e.size = size;
-        e.flags |= fsx::F_SIZED;
+    // Folder sizes that were already known: write them into the rows. In a
+    // list ordered by size that moves rows, so the next frame draws it anew.
+    if tab.set_known_sizes(&sized, app.settings.show_hidden, &mut |folder, modified| dir_sizes.known(folder, modified)) {
+        ctx.request_repaint();
     }
     if touched && !is_active {
         actions.insert(first_action, Action::FocusPane(ti));
@@ -1428,8 +1429,9 @@ fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Actio
     let in_folder = !tab.path.as_os_str().is_empty();
     let searching = tab.search.is_some();
 
-    // Inside an archive: look, copy out, extract. Nothing that would change it.
-    if tab.archive.is_some() {
+    // Inside an archive: look, copy out, extract; and a zip can be changed.
+    if let Some((archive, _)) = &tab.archive {
+        let writable = archive.file_name().is_some_and(|n| crate::archive::can_change(&n.to_string_lossy()));
         if tab.sel_count > 0 {
             item(ui, "Open", "Enter", tab.single_selected().is_some(), Action::OpenSelection);
             if let Some(vi) = tab.single_selected().filter(|&vi| tab.entry(vi).is_dir()) {
@@ -1441,9 +1443,19 @@ fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Actio
                 item(ui, "Extract to other pane", "F6", true, Action::ToOtherPane { moving: false });
             }
             item(ui, "Extract next to the archive", "", true, Action::Extract);
+            if writable {
+                ui.separator();
+                item(ui, "Rename", "F2", tab.single_selected().is_some(), Action::Rename);
+                item(ui, "Delete from the archive", "Del", true, Action::Delete { permanent: true });
+            }
         } else {
             item(ui, "Extract everything next to the archive", "", true, Action::Extract);
             item(ui, "Select all", "Ctrl+A", !tab.view.is_empty(), Action::SelectAll);
+            if writable {
+                ui.separator();
+                item(ui, "Paste into the archive", "Ctrl+V", info.can_paste, Action::Paste);
+                item(ui, "New folder", "Ctrl+Shift+N", true, Action::NewFolder);
+            }
             ui.separator();
             item(ui, "Refresh", "F5", true, Action::Refresh);
             item(ui, "Settings…", "Ctrl+,", true, Action::OpenSettings);
@@ -1456,6 +1468,18 @@ fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Actio
         item(ui, "Open", "Enter", true, Action::OpenSelection);
         if let Some(vi) = single.filter(|&vi| cfg!(windows) && !tab.entry(vi).is_dir()) {
             item(ui, "Open with…", "", true, Action::OpenWith(tab.entry_path(vi)));
+        }
+        // Linux has no chooser of its own to show: list the programs installed for this kind of file.
+        if let Some(vi) = single.filter(|&vi| cfg!(unix) && !tab.entry(vi).is_dir()) {
+            let openers = platform::file_openers(tab.entry(vi).fname());
+            if !openers.is_empty() {
+                let file = tab.entry_path(vi);
+                ui.menu_button("Open with", |ui| {
+                    for (index, label) in openers {
+                        item(ui, label, "", true, Action::OpenFileWith(file.clone(), index));
+                    }
+                });
+            }
         }
         // A folder has no chooser in the system: list the programs registered for folders.
         if let Some(vi) = single.filter(|&vi| tab.entry(vi).is_dir() && !platform::folder_openers().is_empty()) {
@@ -1494,7 +1518,13 @@ fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Actio
         if any_archive {
             item(ui, "Extract here", "", in_folder, Action::Extract);
         }
-        item(ui, "Compress to zip", "", in_folder && !searching, Action::Compress);
+        if in_folder && !searching {
+            ui.menu_button("Compress to", |ui| {
+                for (format, ending) in crate::archive::PACK_FORMATS {
+                    item(ui, &ending[1..], "", true, Action::Compress(format));
+                }
+            });
+        }
         ui.separator();
         item(ui, if tab.sel_count > 1 { "Rename all…" } else { "Rename" }, "F2", in_folder, Action::Rename);
         item(ui, "Delete", "Del", in_folder, Action::Delete { permanent: false });
@@ -1547,6 +1577,7 @@ fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Actio
 // ---------------------------------------------------------------------------
 
 fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
+    let in_archive = app.tabs[app.active].archive.is_some();
     let Some(dialog) = &mut app.dialog else { return };
     let enter = ctx.input(|i| i.key_pressed(Key::Enter));
     let frame = Frame::popup(&ctx.style()).inner_margin(Margin::same(20));
@@ -1564,7 +1595,11 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
                 } else {
                     format!("{} items", fsx::fmt_count(paths.len() as u64))
                 };
-                if *permanent {
+                if in_archive {
+                    ui.heading("Delete from the archive?");
+                    ui.label(format!("{what} will be removed from the archive."));
+                    ui.colored_label(pal.dim, "This cannot be undone.");
+                } else if *permanent {
                     ui.heading("Delete permanently?");
                     ui.label(format!("{what} will be deleted for good."));
                     let minutes = app.settings.hold_minutes;
@@ -1703,6 +1738,27 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
                     let add = Button::new(egui::RichText::new("Add").color(Color32::WHITE)).fill(pal.accent);
                     if ui.add(add).clicked() || enter {
                         actions.push(Action::ConfirmNetwork);
+                    }
+                    if ui.button("Cancel").clicked() {
+                        actions.push(Action::CloseDialog);
+                    }
+                });
+            }
+            Dialog::Password { archive, wrong, focus, .. } => {
+                ui.heading("Password needed");
+                ui.label(format!("“{}” is protected by a password.", platform::display_name(archive)));
+                if *wrong {
+                    ui.colored_label(pal.error, "That password did not open it.");
+                }
+                let field = ui.add(TextEdit::singleline(&mut app.password_text).id(password_id()).password(true).desired_width(380.0).hint_text("Password"));
+                if std::mem::take(focus) {
+                    field.request_focus();
+                }
+                ui.colored_label(pal.dim, "Blitz keeps the password in memory until it closes, and stores it nowhere.");
+                button_row(ui, |ui| {
+                    let open = Button::new(egui::RichText::new("Open").color(Color32::WHITE)).fill(pal.accent);
+                    if ui.add(open).clicked() || enter {
+                        actions.push(Action::ConfirmPassword);
                     }
                     if ui.button("Cancel").clicked() {
                         actions.push(Action::CloseDialog);
@@ -1861,11 +1917,12 @@ fn settings_screen(parts: SettingsParts<'_>, ui: &mut Ui, ctx: &Context, pal: &P
             changed |= choice(ui, &mut s.date, &[("2026-12-31", DateStyle::Iso), ("31/12/2026", DateStyle::DayFirst), ("12/31/2026", DateStyle::MonthFirst)]);
             ui.end_row();
 
-            if cfg!(windows) {
-                ui.label("File icons");
-                changed |= ui.checkbox(&mut s.system_icons, "Show the real icon of each file type").changed();
-                ui.end_row();
-            }
+            ui.label("File icons");
+            changed |= ui
+                .checkbox(&mut s.system_icons, "Show the real icon of each file type")
+                .on_hover_text(if cfg!(windows) { "The icons Windows itself shows for each kind of file." } else { "The icons of the desktop's icon theme. Where the theme has none for a kind of file, Blitz draws its own." })
+                .changed();
+            ui.end_row();
         });
 
         heading(ui, "Behaviour");
@@ -1911,6 +1968,20 @@ fn settings_screen(parts: SettingsParts<'_>, ui: &mut Ui, ctx: &Context, pal: &P
 
             ui.label("Undo permanent delete");
             changed |= choice(ui, &mut s.hold_minutes, &[("Off", 0), ("1 min", 1), ("10 min", 10), ("1 hour", 60)]);
+            ui.end_row();
+
+            ui.label("Copying");
+            changed |= ui
+                .checkbox(&mut s.verify_copies, "Check every copied file against the original")
+                .on_hover_text("Reads each file again after copying it and compares it with the original, so copies take about twice as long. A copy that differs is removed and reported. Moves to another drive are checked too, before the original is removed.")
+                .changed();
+            ui.end_row();
+
+            ui.label("Searching");
+            changed |= ui
+                .checkbox(&mut s.keep_index, "Keep the index of the whole computer between runs")
+                .on_hover_text("Searching the whole computer works from a list of every file name. With this on, the list is saved when Blitz has read the disks, so the first search after starting answers at once from the saved list while the disks are read again. The file holds names only, never contents. Switching this off deletes it.")
+                .changed();
             ui.end_row();
 
             ui.label("Windows");

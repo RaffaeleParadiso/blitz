@@ -66,6 +66,7 @@ pub enum Atom {
     Trash(PathBuf),
 }
 
+#[derive(Clone)]
 pub enum OpKind {
     Copy { sources: Vec<PathBuf>, dest: PathBuf, clash: Clash },
     Move { sources: Vec<PathBuf>, dest: PathBuf, clash: Clash },
@@ -81,6 +82,8 @@ pub enum OpKind {
     ExtractItems { archive: PathBuf, inner: Vec<String>, dest: PathBuf, bytes: u64 },
     /// Pack `sources` into a new zip file at `target`.
     Compress { sources: Vec<PathBuf>, target: PathBuf },
+    /// Change what is inside the zip `archive`.
+    ChangeZip { archive: PathBuf, change: crate::archive::Change },
     /// Replay recorded atoms: forwards (redo) or backwards (undo).
     Replay { atoms: Vec<Atom>, backward: bool },
 }
@@ -95,6 +98,7 @@ impl OpKind {
             OpKind::Extract { .. } => "Extracting",
             OpKind::ExtractItems { .. } => "Unpacking",
             OpKind::Compress { .. } => "Compressing",
+            OpKind::ChangeZip { .. } => "Updating the archive",
             OpKind::Replay { backward: true, .. } => "Undoing",
             OpKind::Replay { backward: false, .. } => "Redoing",
         }
@@ -139,8 +143,9 @@ pub struct Running {
 }
 
 /// Starts `kind` on a worker. `holding` is a folder where replaced and
-/// deleted items may wait for a possible undo (same volume only).
-pub fn start(kind: OpKind, holding: Option<PathBuf>, ctx: Context) -> Running {
+/// deleted items may wait for a possible undo (same volume only). With
+/// `verify`, every copied file is read back and compared with its original.
+pub fn start(kind: OpKind, holding: Option<PathBuf>, verify: bool, ctx: Context) -> Running {
     let progress = Arc::new(Progress::default());
     let (tx, rx) = channel();
     let (question_tx, question) = channel();
@@ -149,6 +154,19 @@ pub fn start(kind: OpKind, holding: Option<PathBuf>, ctx: Context) -> Running {
     let affects = match &kind {
         OpKind::Copy { dest, .. } | OpKind::Move { dest, .. } | OpKind::Extract { dest, .. } | OpKind::ExtractItems { dest, .. } => Some(dest.clone()),
         OpKind::Compress { target, .. } => target.parent().map(Path::to_path_buf),
+        // The folder inside the archive that the change shows up in, written
+        // the way a tab names it: the archive's path, then the path inside.
+        OpKind::ChangeZip { archive, change } => {
+            use crate::archive::Change;
+            let folder = |inner: &str| inner.rsplit_once('/').map_or(archive.clone(), |(folder, _)| archive.join(folder));
+            Some(match change {
+                Change::Add { folder, .. } if folder.is_empty() => archive.clone(),
+                Change::Add { folder, .. } => archive.join(folder),
+                Change::Rename { to, .. } => folder(to),
+                Change::NewFolder(path) => folder(path),
+                Change::Remove(gone) => gone.first().map_or(archive.clone(), |first| folder(first)),
+            })
+        }
         OpKind::Trash { paths } | OpKind::Delete { paths } => paths.first().and_then(|p| p.parent()).map(Path::to_path_buf),
         OpKind::Replay { atoms, backward } => {
             let landing = |a: &Atom| match (a, backward) {
@@ -173,6 +191,8 @@ pub fn start(kind: OpKind, holding: Option<PathBuf>, ctx: Context) -> Running {
                 answer: answer_rx,
                 stage_seq: 0,
                 each: std::collections::HashMap::new(),
+                verify,
+                failures: 0,
             };
             w.run(kind);
             w.out.cancelled = w.cancelled();
@@ -194,6 +214,10 @@ struct Worker {
     stage_seq: u32,
     /// Per-name decisions from the clash dialog, overriding the general one.
     each: std::collections::HashMap<String, Clash>,
+    /// Read every copied file back and compare it with its original.
+    verify: bool,
+    /// How many things went wrong so far (the list of messages is cut short).
+    failures: u64,
 }
 
 impl Worker {
@@ -202,6 +226,7 @@ impl Worker {
     }
 
     fn fail(&mut self, path: &Path, e: impl std::fmt::Display) {
+        self.failures += 1;
         if self.out.errors.len() < 50 {
             self.out.errors.push(format!("{}: {e}", path.display()));
         }
@@ -223,7 +248,7 @@ impl Worker {
         match kind {
             OpKind::Copy { sources, dest, clash } => {
                 let Some(clash) = self.settle(&sources, &dest, clash) else { return };
-                self.p.total_bytes.store(total_size(&sources, &self.p.cancel), Ordering::Relaxed);
+                self.p.total_bytes.store(total_size(&sources, &self.p.cancel) * self.passes(), Ordering::Relaxed);
                 for src in sources {
                     if self.cancelled() {
                         break;
@@ -311,6 +336,21 @@ impl Worker {
                         let _ = fs::remove_file(&target);
                     }
                     Err(e) => self.fail(&target, e),
+                }
+                self.tick();
+            }
+            OpKind::ChangeZip { archive, change } => {
+                let mut total = fs::metadata(&archive).map_or(0, |meta| meta.len());
+                if let crate::archive::Change::Add { sources, .. } = &change {
+                    total += total_size(sources, &self.p.cancel);
+                }
+                self.p.total_bytes.store(total, Ordering::Relaxed);
+                match crate::archive::change(&archive, &change, &self.p.cancel, &self.p.done_bytes) {
+                    Ok(made) => {
+                        // Nothing here can be undone, so nothing is recorded for the history.
+                        self.out.created.extend(made.iter().map(|path| path.rsplit('/').next().unwrap_or(path).to_string()));
+                    }
+                    Err(e) => self.fail(&archive, e),
                 }
                 self.tick();
             }
@@ -547,12 +587,22 @@ impl Worker {
         if fs::rename(src, target).is_ok() {
             return Ok(());
         }
-        self.p.total_bytes.fetch_add(total_size(&[src.to_path_buf()], &self.p.cancel), Ordering::Relaxed);
+        self.p.total_bytes.fetch_add(total_size(&[src.to_path_buf()], &self.p.cancel) * self.passes(), Ordering::Relaxed);
+        let failures = self.failures;
         self.copy_tree(src, target)?;
         if self.cancelled() {
             return Ok(());
         }
+        // The original goes only when all of it has arrived.
+        if self.failures > failures {
+            return Err(io::Error::other("not everything could be copied, so the original was left where it is"));
+        }
         erase(src)
+    }
+
+    /// How many times each byte of a copy is read: once, or twice when copies are checked.
+    fn passes(&self) -> u64 {
+        if self.verify { 2 } else { 1 }
     }
 
     fn copy_tree(&mut self, src: &Path, dst: &Path) -> io::Result<()> {
@@ -579,6 +629,33 @@ impl Worker {
     }
 
     fn copy_file(&mut self, src: &Path, dst: &Path, len: u64) -> io::Result<()> {
+        self.write_copy(src, dst, len)?;
+        if !self.verify || self.cancelled() {
+            return Ok(());
+        }
+        let p = self.p.clone();
+        let go_on = || {
+            while p.paused.load(Ordering::Relaxed) && !p.cancel.load(Ordering::Relaxed) {
+                std::thread::sleep(std::time::Duration::from_millis(60));
+            }
+            !p.cancel.load(Ordering::Relaxed)
+        };
+        let counted = |n: u64| {
+            p.done_bytes.fetch_add(n, Ordering::Relaxed);
+        };
+        match same_content(src, dst, &go_on, &counted) {
+            Ok(Some(true)) => Ok(()),
+            // Cancelled half way: the copy stays unchecked, like any other cancelled copy stays partial.
+            Ok(None) => Ok(()),
+            Ok(Some(false)) => {
+                let _ = fs::remove_file(dst);
+                Err(io::Error::other("the copy differs from the original and was removed"))
+            }
+            Err(e) => Err(io::Error::other(format!("the copy could not be checked against the original: {e}"))),
+        }
+    }
+
+    fn write_copy(&mut self, src: &Path, dst: &Path, len: u64) -> io::Result<()> {
         const BIG: u64 = 64 * 1024 * 1024;
         if len < BIG {
             // The OS fast path (CopyFileEx / copy_file_range), which also
@@ -617,6 +694,98 @@ impl Worker {
         }
         Ok(())
     }
+}
+
+/// How much is compared at a time when a copy is checked. A multiple of
+/// every usual sector size, which reading past the cache asks for.
+const CHECK_CHUNK: usize = 4 * 1024 * 1024;
+
+/// Opens a file for reading past the system's cache, so that what comes back
+/// is what the disk holds and not what was just written to memory.
+#[cfg(windows)]
+fn open_uncached(path: &Path) -> io::Result<fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_FLAG_NO_BUFFERING: u32 = 0x2000_0000;
+    const FILE_FLAG_SEQUENTIAL_SCAN: u32 = 0x0800_0000;
+    fs::OpenOptions::new().read(true).custom_flags(FILE_FLAG_NO_BUFFERING | FILE_FLAG_SEQUENTIAL_SCAN).open(path)
+}
+
+#[cfg(not(windows))]
+fn open_uncached(path: &Path) -> io::Result<fs::File> {
+    // Without a portable way past the cache, at least everything is on its way to the disk first.
+    let file = fs::File::open(path)?;
+    let _ = file.sync_all();
+    Ok(file)
+}
+
+/// Reads until `want` bytes have come or the file ends; how many came. Every
+/// request offers the whole of `buf`, which reading past the cache asks for.
+fn read_upto(file: &mut fs::File, buf: &mut [u8], want: usize) -> io::Result<usize> {
+    let mut got = 0;
+    while got < want {
+        match file.read(&mut buf[got..]) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(got)
+}
+
+/// Whether two files hold the same bytes. `go_on` is asked between chunks
+/// (it may wait, and false stops the comparison: the answer is then `None`);
+/// `counted` hears how many bytes of the copy have been compared.
+fn same_content(original: &Path, copy: &Path, go_on: &dyn Fn() -> bool, counted: &dyn Fn(u64)) -> io::Result<Option<bool>> {
+    if fs::metadata(original)?.len() != fs::metadata(copy)?.len() {
+        return Ok(Some(false));
+    }
+    // Reading past the cache is not possible everywhere (some network and
+    // virtual drives refuse it): there the ordinary way has to do.
+    let mut reported = 0;
+    let uncached = open_uncached(copy).and_then(|file| compare(original, file, go_on, &|n| counted(n), &mut reported));
+    match uncached {
+        Ok(answer) => Ok(answer),
+        Err(_) => {
+            let mut again = 0;
+            // What the first try already reported is not reported twice.
+            let skip = std::cell::Cell::new(reported);
+            let tell = |n: u64| {
+                let held = skip.get().min(n);
+                skip.set(skip.get() - held);
+                if n > held {
+                    counted(n - held);
+                }
+            };
+            compare(original, fs::File::open(copy)?, go_on, &tell, &mut again)
+        }
+    }
+}
+
+fn compare(original: &Path, mut copy: fs::File, go_on: &dyn Fn() -> bool, counted: &dyn Fn(u64), reported: &mut u64) -> io::Result<Option<bool>> {
+    let mut left = fs::metadata(original)?.len();
+    let mut original = fs::File::open(original)?;
+    // Reading past the cache wants its memory on a sector boundary.
+    const ALIGN: usize = 4096;
+    let mut a = vec![0u8; CHECK_CHUNK];
+    let mut raw = vec![0u8; CHECK_CHUNK + ALIGN];
+    let start = raw.as_ptr().align_offset(ALIGN);
+    let b = &mut raw[start..start + CHECK_CHUNK];
+    while left > 0 {
+        if !go_on() {
+            return Ok(None);
+        }
+        let want = left.min(CHECK_CHUNK as u64) as usize;
+        let got = read_upto(&mut original, &mut a[..want], want)?;
+        let other = read_upto(&mut copy, b, want)?;
+        if got != want || other < want || a[..want] != b[..want] {
+            return Ok(Some(false));
+        }
+        counted(want as u64);
+        *reported += want as u64;
+        left -= want as u64;
+    }
+    Ok(Some(true))
 }
 
 /// Removes a file or a whole folder for good.
@@ -694,7 +863,14 @@ fn total_size(paths: &[PathBuf], cancel: &AtomicBool) -> u64 {
 
 fn split_ext(name: &str) -> (&str, &str) {
     match name.rfind('.') {
-        Some(i) if i > 0 => (&name[..i], &name[i..]),
+        Some(i) if i > 0 => {
+            // "backup.tar.gz" ends in ".tar.gz", not just ".gz".
+            let stem = &name[..i];
+            match stem.len().checked_sub(4) {
+                Some(j) if j > 0 && stem.is_char_boundary(j) && stem[j..].eq_ignore_ascii_case(".tar") => (&name[..j], &name[j..]),
+                _ => (stem, &name[i..]),
+            }
+        }
         _ => (name, ""),
     }
 }
@@ -737,11 +913,48 @@ mod tests {
     }
 
     fn run(kind: OpKind) -> Finished {
-        start(kind, None, Context::default()).rx.recv().unwrap()
+        start(kind, None, false, Context::default()).rx.recv().unwrap()
     }
 
     fn run_held(kind: OpKind, holding: &Path) -> Finished {
-        start(kind, Some(holding.to_path_buf()), Context::default()).rx.recv().unwrap()
+        start(kind, Some(holding.to_path_buf()), false, Context::default()).rx.recv().unwrap()
+    }
+
+    #[test]
+    fn checked_copies() {
+        let d = scratch("verify");
+        let (src, dst) = (d.join("src"), d.join("dst"));
+        fs::create_dir_all(src.join("tree")).unwrap();
+        fs::create_dir_all(&dst).unwrap();
+        // More than one chunk, and not a whole number of them.
+        let big: Vec<u8> = (0..CHECK_CHUNK + 12_345).map(|i| (i % 251) as u8).collect();
+        fs::write(src.join("tree/big.bin"), &big).unwrap();
+        fs::write(src.join("tree/empty"), b"").unwrap();
+        fs::write(src.join("one.txt"), b"one").unwrap();
+
+        // A checked copy arrives whole, and the progress counts both passes.
+        let op = start(copy(vec![src.join("tree"), src.join("one.txt")], &dst, Clash::KeepBoth), None, true, Context::default());
+        let r = op.rx.recv().unwrap();
+        assert!(r.errors.is_empty(), "{:?}", r.errors);
+        assert_eq!(fs::read(dst.join("tree/big.bin")).unwrap(), big);
+        let twice = 2 * (big.len() as u64 + 3);
+        assert_eq!(op.progress.total_bytes.load(Ordering::Relaxed), twice);
+        assert_eq!(op.progress.done_bytes.load(Ordering::Relaxed), twice);
+
+        // The comparison itself: equal, one byte off at the very end, shorter, and stopped.
+        let yes = || true;
+        let quiet = |_: u64| {};
+        let same = |a: &Path, b: &Path| same_content(a, b, &yes, &quiet).unwrap();
+        assert_eq!(same(&src.join("tree/big.bin"), &dst.join("tree/big.bin")), Some(true));
+        assert_eq!(same(&src.join("tree/empty"), &dst.join("tree/empty")), Some(true));
+        let mut off = big.clone();
+        *off.last_mut().unwrap() ^= 1;
+        fs::write(d.join("off.bin"), &off).unwrap();
+        assert_eq!(same(&src.join("tree/big.bin"), &d.join("off.bin")), Some(false));
+        fs::write(d.join("short.bin"), &big[..big.len() - 1]).unwrap();
+        assert_eq!(same(&src.join("tree/big.bin"), &d.join("short.bin")), Some(false));
+        assert_eq!(same_content(&src.join("tree/big.bin"), &dst.join("tree/big.bin"), &|| false, &quiet).unwrap(), None);
+        fs::remove_dir_all(&d).unwrap();
     }
 
     fn copy(sources: Vec<PathBuf>, dest: &Path, clash: Clash) -> OpKind {
@@ -765,6 +978,9 @@ mod tests {
         assert_eq!(unique_name(&d, "a.txt", true), d.join("a - Copy.txt"));
         fs::write(d.join("a - Copy.txt"), b"1").unwrap();
         assert_eq!(unique_name(&d, "a.txt", true), d.join("a - Copy (2).txt"));
+        fs::write(d.join("pack.tar.gz"), b"1").unwrap();
+        assert_eq!(unique_name(&d, "pack.tar.gz", false), d.join("pack (2).tar.gz"));
+        assert_eq!(split_ext(".tar.gz"), (".tar", ".gz"));
         fs::remove_dir_all(&d).unwrap();
     }
 
@@ -879,7 +1095,7 @@ mod tests {
         fs::write(dst.join("a.txt"), "old").unwrap();
 
         // Answered "skip".
-        let op = start(copy(vec![src.join("a.txt")], &dst, Clash::Ask), None, Context::default());
+        let op = start(copy(vec![src.join("a.txt")], &dst, Clash::Ask), None, false, Context::default());
         let asked = op.question.recv().unwrap();
         assert_eq!((asked.len(), asked[0].name.as_str(), asked[0].existing.0, asked[0].incoming.0), (1, "a.txt", 3, 3));
         op.answer.send(Some(ClashAnswer::all(Clash::Skip))).unwrap();
@@ -891,7 +1107,7 @@ mod tests {
         }
         fs::write(dst.join("b.txt"), "old b").unwrap();
         let all = vec![src.join("a.txt"), src.join("b.txt"), src.join("c.txt")];
-        let op = start(copy(all, &dst, Clash::Ask), None, Context::default());
+        let op = start(copy(all, &dst, Clash::Ask), None, false, Context::default());
         let asked: Vec<String> = op.question.recv().unwrap().into_iter().map(|c| c.name).collect();
         assert_eq!(asked, ["a.txt", "b.txt"]);
         let each = [("a.txt".to_string(), Clash::KeepBoth)].into_iter().collect();
@@ -908,7 +1124,7 @@ mod tests {
         }
 
         // Dismissed: nothing happens.
-        let op = start(copy(vec![src.join("a.txt")], &dst, Clash::Ask), None, Context::default());
+        let op = start(copy(vec![src.join("a.txt")], &dst, Clash::Ask), None, false, Context::default());
         op.question.recv().unwrap();
         op.answer.send(None).unwrap();
         let r = op.rx.recv().unwrap();
@@ -917,7 +1133,7 @@ mod tests {
 
         // No clash, no question.
         fs::write(src.join("fresh.txt"), "x").unwrap();
-        let op = start(copy(vec![src.join("fresh.txt")], &dst, Clash::Ask), None, Context::default());
+        let op = start(copy(vec![src.join("fresh.txt")], &dst, Clash::Ask), None, false, Context::default());
         assert_eq!(op.rx.recv().unwrap().created, ["fresh.txt"]);
         assert!(op.question.try_recv().is_err());
         fs::remove_dir_all(&d).unwrap();

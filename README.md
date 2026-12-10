@@ -32,7 +32,7 @@ Main capabilities:
 - Copy, move, rename and delete with undo and redo, including a grace period for permanent deletes.
 - Search by name, by content, with filters, and across every fixed disk.
 - A preview pane for pictures, text and PDF documents, with page navigation and search inside the file.
-- Archives (zip, tar, 7z, rar) that open like folders.
+- Archives (zip, tar, 7z, rar) that open like folders, with passwords where the archive asks for one; zip archives can be changed in place.
 - Every setting in one plain-text file, and an optional self-contained mode that keeps everything in one folder.
 
 ## Platform support
@@ -129,13 +129,14 @@ blitz [FOLDER]
 - **Permanent deletes can be undone for a while.** Items deleted with Shift+Del wait in a private holding folder for 10 minutes, or until Blitz closes, before they are erased. This applies to files on the same drive as the user profile; elsewhere a permanent delete is immediate, and Blitz says so.
 - **Rename many at once.** Select several items and press F2: a pattern such as `Trip {n:3}` (`{name}` is the old name, `{n}` a running number), optional find and replace, and a preview before applying. One undo reverts the whole batch.
 - **Transfer window.** Longer copies and moves show progress, speed and time left, and can be paused, resumed or cancelled individually.
+- **Verification after copy** (off by default; Settings, Copying). Every copied file is read back and compared with its original, byte for byte, which roughly doubles the time a copy takes. On Windows the copy is read from the disk itself, past the system's file cache. A copy that differs is removed and reported. A move to another drive is checked the same way before the original is removed, and the original stays if anything could not be copied.
 
 ### Search
 
 - **Filter as you type** in the search box; Enter searches subfolders by name, on all cores.
 - **Search inside files** with Ctrl+Enter. Binary files and files over 16 MB are skipped.
 - **Filters** in any search: `size:>10mb`, `size:<500kb`, `type:image` (also `video`, `audio`, `doc`, `archive`, `code`, `text`, `app`, `folder`, `file`), `ext:pdf` or `ext:jpg,png`, `modified:today` (also `yesterday`, `week`, `month`, `year`, `>2026-01-31`, `<2026-01-31`). Example: `report type:doc modified:month`.
-- **Search the whole computer** with Ctrl+Shift+F: every fixed disk, by name, with results as you type. The first use reads all file names into memory; later searches take a few milliseconds. The index exists only while Blitz runs, follows changes in open folders, and is rebuilt when it is more than ten minutes old or on F5. Network drives, removable drives and, inside WSL, the Windows drives are left out.
+- **Search the whole computer** with Ctrl+Shift+F: every fixed disk, by name, with results as you type. The first use reads all file names into memory; later searches take a few milliseconds. The index follows changes in open folders and is rebuilt when it is more than ten minutes old or on F5. It is also saved when a scan completes, so the first search after the next start answers at once from the saved list while the disks are read again in the background. The saved file holds names only, never contents, takes roughly 40 bytes per file, and can be switched off under Settings, Searching, which also deletes it. Network drives, removable drives and, inside WSL, the Windows drives are left out.
 
 ### Preview pane
 
@@ -154,9 +155,11 @@ Scanned documents hold pictures of pages rather than text and cannot be searched
 ### Archives
 
 - Zip, tar, tar.gz / tgz, 7z and rar files open like folders: open a file straight from the archive, copy items out, or extract only the selection.
-- "Extract here" unpacks a whole archive into a new folder and "Compress to zip" packs the selection. Both can be undone.
-- Archives are read-only: nothing inside can be renamed, deleted or added.
-- 7z is read by Blitz itself (LZMA, LZMA2, BZip2 and PPMd, without passwords). Rar needs an external program, as listed under [Requirements](#requirements).
+- "Extract here" unpacks a whole archive into a new folder, and "Compress to" packs the selection into a zip, tar.gz or 7z archive. Both can be undone. Files packed into a zip keep their dates.
+- **Passwords.** A zip or 7z archive that is protected asks for its password when it is opened or unpacked, and says so when the password is wrong. The password is kept in memory until Blitz closes and is stored nowhere. Both kinds of zip protection (AES and the older ZipCrypto) and 7z archives with hidden file names are handled.
+- **Zip archives can be changed in place.** Inside a zip, paste or drop files to add them (always as a copy; a taken name gets a number), rename an item with F2, delete with Del, and create a folder with Ctrl+Shift+N. The archive is never edited directly: a new one is written beside it and takes its place only when it is complete, so an error or a cancel leaves the original untouched. Entries that stay are carried over byte for byte, without being unpacked. Files added to a protected zip are protected with the same password. These changes cannot be undone with Ctrl+Z, and deleting always asks first.
+- Tar, 7z and rar archives are read-only.
+- 7z is read and written by Blitz itself (LZMA, LZMA2, BZip2 and PPMd). Rar needs an external program, as listed under [Requirements](#requirements).
 
 ### Sidebar
 
@@ -169,10 +172,10 @@ Scanned documents hold pictures of pages rather than text and cannot be searched
 - "Add network place" accepts `\\server\share` or `smb://server/share`. On Linux the address is mounted through the desktop with `gio`, which also handles `sftp://` addresses.
 - Folders of OneDrive, Dropbox, Google Drive, iCloud Drive, Nextcloud, pCloud and MEGA are listed under Cloud when present. On Windows, online-only files carry a cloud badge and are never downloaded just to draw a thumbnail or a preview.
 
-### Windows integration
+### System integration
 
-- Each file type shows its own system icon.
-- "Open with" opens the system chooser for files. For folders it lists File Explorer and the programs registered in the Windows folder menu (an editor, a terminal and so on).
+- **File icons.** Each file type shows the icon the system has for it: the shell's icons on Windows, the icons of the desktop's icon theme on Linux (the theme set in GNOME, GTK or KDE, then the themes it builds on). Where the system has none, Blitz draws its own. This can be switched off in the settings.
+- **Open with.** On Windows, "Open with" opens the system chooser for files; for folders it lists File Explorer and the programs registered in the Windows folder menu (an editor, a terminal and so on). On Linux it lists the installed programs that say they open that kind of file or folder, the preferred one first, including programs installed as Flatpaks or snaps.
 
 ### Session
 
@@ -216,7 +219,7 @@ These are the defaults. All but the clipboard keys can be changed in the setting
 
 ## Configuration
 
-Ctrl+, or the gear button opens the settings screen: theme, accent colour, row height, interface size, date format, start folder, folder sizes, hidden files, recycle-bin confirmation, how long a permanent delete stays undoable, the one-window behaviour, the sidebar, and the keyboard shortcuts. Changes apply immediately.
+Ctrl+, or the gear button opens the settings screen: theme, accent colour, row height, interface size, date format, file icons, start folder, folder sizes, hidden files, recycle-bin confirmation, how long a permanent delete stays undoable, verification after copy, the saved search index, the one-window behaviour, the sidebar, and the keyboard shortcuts. Changes apply immediately.
 
 All settings are stored in one plain-text file, which can also be edited by hand. Use "Reload from file" in the settings screen, or restart, to apply manual edits.
 
@@ -242,6 +245,10 @@ folder_sizes = off
 sizes_on = D:\Projects
 sizes_off = C:\Windows
 two_panes = on
+# read every copied file back and compare it with the original
+verify_copies = on
+# keep the list of file names for whole-computer search between runs
+keep_index = on
 network = \\nas\media
 # sidebar: a section switched off, and an entry taken out of it
 sidebar_hide_section = recent
@@ -250,7 +257,7 @@ sidebar_remove = C:\Users\me\Music
 key.new_tab = Ctrl+T, Ctrl+Shift+U
 ```
 
-Window geometry and the undo history are kept separately in `app.ron`, under `%APPDATA%\blitz\data` on Windows and `~/.local/share/blitz` on Linux. Nothing is written into the program file.
+Window geometry and the undo history are kept separately in `app.ron`, under `%APPDATA%\blitz\data` on Windows and `~/.local/share/blitz` on Linux. The saved search index is `index.bin`, under `%LOCALAPPDATA%\blitz` on Windows and `~/.cache/blitz` on Linux. Nothing is written into the program file.
 
 ## Portable use and installation
 
@@ -263,6 +270,7 @@ Blitz\
   blitz.exe
   settings.conf      settings
   data\app.ron       window geometry and undo history
+  index.bin          saved search index
   data\held\         permanently deleted items while they can still be undone
 ```
 
@@ -281,7 +289,7 @@ The folder can be moved or copied as a whole, to another disk or a USB stick. On
 - **The list is virtualised and painted directly.** Only the rows on screen are laid out, so a folder with a million files costs the same per frame as one with ten.
 - **Recently visited folders are kept in memory**, so Back and Up repaint at once while a fresh listing loads behind them.
 - **Nothing runs when idle.** The window repaints only on input or when a worker has news.
-- **Icons are vector shapes**: no icon font and no per-file shell lookups in the list.
+- **Icons cost nothing per file.** The built-in icons are vector shapes, and a system icon is fetched once per file type on a worker thread, never per file in the list.
 - **Thumbnails and previews are decoded on worker threads**, newest request first, so whatever just scrolled into view appears first.
 
 `blitz --bench <folder>` measures the lister on your own machine.
@@ -292,7 +300,7 @@ The folder can be moved or copied as a whole, to another disk or a USB stick. On
 
 Blitz runs as an X11 application whenever an X server is available, which includes XWayland on Wayland desktops and WSLg. X11 is what allows a file drag to continue into other applications. `blitz --wayland` gives a native Wayland window instead, without drag-out. Under WSLg, drags reach other Linux applications but not Windows applications.
 
-The drawn icons are used for all file types, and "Open with" is not available.
+File types, icons and programs come from the freedesktop.org files every desktop shares (`mime/globs2`, icon themes, `.desktop` entries, `mimeapps.list`). Programs that need a terminal are not offered under "Open with".
 
 ### Windows
 
@@ -309,9 +317,9 @@ There is no built-in SFTP client. Blitz does not change which program opens fold
 | `src/ops.rs`, `src/history.rs`, `src/rename.rs` | File operations, undo history, batch rename |
 | `src/index.rs`, `src/dirsize.rs` | Whole-computer index and folder sizes |
 | `src/preview.rs`, `src/thumbs.rs` | Preview pane content and thumbnails |
-| `src/archive.rs`, `src/arcview.rs` | Reading archives and browsing inside them |
+| `src/archive.rs`, `src/arcview.rs`, `src/zipedit.rs` | Reading, writing and changing archives, and browsing inside them |
 | `src/settings.rs`, `src/keys.rs` | Settings file and keyboard shortcuts |
-| `src/platform.rs`, `src/xdnd.rs`, `src/instance.rs` | System integration, X11 drag and drop, single-window behaviour |
+| `src/platform.rs`, `src/xdg.rs`, `src/xdnd.rs`, `src/instance.rs` | System integration, the Linux desktop's file types, icons and programs, X11 drag and drop, single-window behaviour |
 | `src/icons.rs`, `src/fonts.rs` | Vector icons and fonts |
 | `packaging/` | Installers, the portable folder script and the application icon |
 | `tools/xfake` | Test helper that performs a real mouse drag between two X11 windows |
@@ -322,7 +330,7 @@ There is no built-in SFTP client. Blitz does not change which program opens fold
 cargo test --release
 ```
 
-The tests cover sorting, matching, search filters, path handling, the settings file, keyboard shortcuts, the undo history file, batch-rename patterns, archives (zip, tar, 7z and rar, including names that try to escape the target folder), listings inside archives, the whole-computer index, folder sizes, text detection and text search for previews, reading the pages and text of a PDF, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, the holding area, undo and redo), recycle-and-restore, and the data handed to other applications during a drag.
+The tests cover sorting, matching, search filters, path handling, the settings file, keyboard shortcuts, the undo history file, batch-rename patterns, archives (zip, tar, 7z and rar, including names that try to escape the target folder, passwords, and changing a zip in place), listings inside archives, the whole-computer index and its saved file, folder sizes, file types, programs and theme icons of a Linux desktop, text detection and text search for previews, reading the pages and text of a PDF, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, verification, the holding area, undo and redo), recycle-and-restore, and the data handed to other applications during a drag.
 
 The interface can also be driven by script and checked from screenshots; the options are listed at the top of `src/main.rs`.
 
@@ -331,11 +339,9 @@ The interface can also be driven by script and checked from screenshots; the opt
 Not implemented:
 
 - macOS support.
-- System file icons and "Open with" on Linux.
-- Changing archives in place, password-protected archives, and creating formats other than zip.
-- A saved whole-computer index. The index is rebuilt in memory on first use, so the first search after starting Blitz waits for the scan.
-- A built-in SFTP client, and sync status for cloud folders on Linux.
-- Verification after copy, and automatic updates.
+- A built-in SFTP client. On Linux, `sftp://` places are mounted through the desktop; on Windows there is no way to open them.
+- Sync status for cloud folders on Linux.
+- Automatic updates.
 - Translations.
 
 Known gaps:
@@ -344,7 +350,9 @@ Known gaps:
 - Documents other than PDF get a thumbnail on Windows only when a preview handler is installed.
 - A search in a PDF finds the pages that contain the text; the matches are not marked on the page itself.
 - Held permanent deletes do not work across drives.
-- A rar archive is unpacked as a whole each time something is taken out of it.
+- A rar archive is unpacked as a whole each time something is taken out of it, and one that asks for a password cannot be opened.
+- Only zip archives can be changed in place, and a zip that is split over several files or carries a program in front of it is refused.
+- The saved search index can be out of date for the first seconds after a start, until the fresh scan has finished.
 - Searching inside an archive only filters the folder on screen.
 
 ## Contributing
@@ -357,4 +365,4 @@ The project is not yet open to outside contributions. When it is, the working ru
 
 ## License
 
-No license has been chosen yet. Until a license file is added to the repository, all rights are reserved.
+Blitz is released under the MIT License. See [LICENSE](LICENSE).

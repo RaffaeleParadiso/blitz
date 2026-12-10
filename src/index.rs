@@ -13,6 +13,10 @@
 //! always sits before everything inside it**. That lets "find this path" and
 //! "drop this folder and all below it" each be a single pass from front to
 //! back, with no per-folder child lists to store.
+//!
+//! The index can be kept in a file between runs (`build_kept`). The first
+//! search after starting then answers from what the last run knew, while a
+//! fresh scan of the disks runs behind it and takes its place when done.
 
 // Nothing in the UI calls this module yet; without this every public item
 // would be reported as unused. Remove once it is wired in.
@@ -66,7 +70,8 @@ pub struct Index {
 pub enum Status {
     /// Never built.
     Empty,
-    /// A scan is running; `seen` entries so far.
+    /// A scan is running; `seen` entries so far. Searches are answered
+    /// meanwhile if there are older contents (`Index::built`).
     Building { seen: u64 },
     /// Ready to search.
     Ready { entries: u64, took: Duration },
@@ -93,6 +98,9 @@ struct Inner {
     /// missing from the new contents; so changes reported meanwhile are also
     /// kept here and applied again, in order, once the new contents are in.
     pending: Mutex<Option<Vec<Change>>>,
+    /// Held while the index file is written, so two scans that end close
+    /// together do not write it at the same time.
+    storing: Mutex<()>,
 }
 
 #[derive(Clone)]
@@ -118,6 +126,7 @@ impl Index {
                 entries: AtomicU64::new(0),
                 took_nanos: AtomicU64::new(0),
                 pending: Mutex::new(None),
+                storing: Mutex::new(()),
             }),
         }
     }
@@ -130,7 +139,17 @@ impl Index {
     ///
     /// A root that is the same as, or inside, another root is dropped, so no
     /// file is listed twice. A root that does not exist is skipped.
+    #[cfg(test)]
     pub fn build(&self, roots: Vec<PathBuf>, wake: impl Fn() + Send + Sync + 'static) {
+        self.build_kept(roots, None, wake);
+    }
+
+    /// `build`, with the index kept in the file `store` between runs. If
+    /// nothing has been scanned yet in this run and the file holds an index
+    /// of the same roots, that is taken first (and `wake` called), so
+    /// searches have something to answer from within a moment; the scan then
+    /// runs as usual and its result is written to the file.
+    pub fn build_kept(&self, roots: Vec<PathBuf>, store: Option<PathBuf>, wake: impl Fn() + Send + Sync + 'static) {
         if self.inner.busy.swap(true, Ordering::AcqRel) {
             return;
         }
@@ -139,7 +158,19 @@ impl Index {
         let inner = self.inner.clone();
         let spawned = std::thread::Builder::new()
             .name("indexer".into())
-            .spawn(move || inner.run_build(&roots, &wake));
+            .spawn(move || {
+                if let Some(store) = &store
+                    && !inner.built.load(Ordering::Acquire)
+                    && inner.load(store, &roots)
+                {
+                    wake();
+                }
+                inner.run_build(&roots, &wake);
+                if let Some(store) = &store {
+                    // Best effort: without the file the next run simply scans first.
+                    let _ = inner.save(store, &roots);
+                }
+            });
         if spawned.is_err() {
             // The system would not give us a thread: stay as we were.
             *self.inner.pending.lock().unwrap() = None;
@@ -289,6 +320,32 @@ impl Index {
 }
 
 impl Inner {
+    /// Takes the index kept in `store` if it is one of these `roots`.
+    fn load(&self, store: &Path, roots: &[PathBuf]) -> bool {
+        let Some(kept) = std::fs::read(store).ok().and_then(|bytes| Data::from_bytes(&bytes, roots)) else { return false };
+        let mut data = self.data.write().unwrap();
+        *data = kept;
+        self.entries.store(data.live, Ordering::Relaxed);
+        self.built.store(true, Ordering::Release);
+        true
+    }
+
+    /// Writes the index to `store`: to a file beside it first, which then
+    /// takes its place, so a half-written index is never left there.
+    fn save(&self, store: &Path, roots: &[PathBuf]) -> std::io::Result<()> {
+        let _one_at_a_time = self.storing.lock().unwrap_or_else(|e| e.into_inner());
+        // Searches go on while this holds the lock for reading.
+        let bytes = self.data.read().unwrap().to_bytes(roots);
+        if let Some(folder) = store.parent() {
+            std::fs::create_dir_all(folder)?;
+        }
+        let draft = store.with_extension("tmp");
+        std::fs::write(&draft, bytes)?;
+        std::fs::rename(&draft, store).inspect_err(|_| {
+            let _ = std::fs::remove_file(&draft);
+        })
+    }
+
     /// The body of the background thread started by `build`.
     fn run_build(&self, roots: &[PathBuf], wake: &(dyn Fn() + Send + Sync)) {
         let started = Instant::now();
@@ -393,7 +450,111 @@ struct Located<'p> {
     missing: Vec<&'p OsStr>,
 }
 
+/// What the index file starts with; the digit changes with the layout.
+const STORE_MARK: &[u8; 8] = b"BLITZIX1";
+
+/// The roots as they are written into the index file.
+fn store_roots(out: &mut Vec<u8>, roots: &[PathBuf]) {
+    out.extend_from_slice(&(roots.len() as u32).to_le_bytes());
+    for root in roots {
+        let text = root.to_string_lossy();
+        out.extend_from_slice(&(text.len() as u32).to_le_bytes());
+        out.extend_from_slice(text.as_bytes());
+    }
+}
+
+/// Reads from the front of `bytes`, which then starts behind what was read.
+struct Reader<'a>(&'a [u8]);
+
+impl<'a> Reader<'a> {
+    fn take(&mut self, len: usize) -> Option<&'a [u8]> {
+        let (head, rest) = self.0.split_at_checked(len)?;
+        self.0 = rest;
+        Some(head)
+    }
+
+    fn u32(&mut self) -> Option<u32> {
+        Some(u32::from_le_bytes(self.take(4)?.try_into().ok()?))
+    }
+
+    fn u64(&mut self) -> Option<u64> {
+        Some(u64::from_le_bytes(self.take(8)?.try_into().ok()?))
+    }
+
+    fn roots(&mut self) -> Option<Vec<String>> {
+        let count = self.u32()?;
+        (0..count).map(|_| {
+            let len = self.u32()? as usize;
+            String::from_utf8(self.take(len)?.to_vec()).ok()
+        }).collect()
+    }
+}
+
 impl Data {
+    /// The index as the bytes of its file. `asked` are the folders the scan
+    /// was started for, which is what a later run recognises the file by.
+    fn to_bytes(&self, asked: &[PathBuf]) -> Vec<u8> {
+        let mut out = Vec::with_capacity(64 + self.entries.len() * 12 + self.names.len());
+        out.extend_from_slice(STORE_MARK);
+        // Names are kept as this system writes them, so the file is for this system.
+        out.push(cfg!(windows) as u8);
+        store_roots(&mut out, &distinct_roots(asked));
+        store_roots(&mut out, &self.roots);
+        out.extend_from_slice(&self.live.to_le_bytes());
+        out.extend_from_slice(&(self.entries.len() as u64).to_le_bytes());
+        out.extend_from_slice(&(self.names.len() as u64).to_le_bytes());
+        for entry in &self.entries {
+            out.extend_from_slice(&entry.name_off.to_le_bytes());
+            out.extend_from_slice(&entry.parent.to_le_bytes());
+            out.extend_from_slice(&entry.name_len.to_le_bytes());
+            out.extend_from_slice(&[entry.flags, 0]);
+        }
+        out.extend_from_slice(&self.names);
+        out
+    }
+
+    /// The index in the bytes of a file written by `to_bytes` for the same
+    /// folders. None for anything else, and for a file that is cut short or
+    /// does not add up: everything the rest of the code relies on (a parent
+    /// sits before its children, a name lies inside the name buffer, the
+    /// roots come first) is checked here, once.
+    fn from_bytes(bytes: &[u8], asked: &[PathBuf]) -> Option<Data> {
+        let mut file = Reader(bytes);
+        if file.take(8)? != STORE_MARK || file.take(1)? != [cfg!(windows) as u8] {
+            return None;
+        }
+        let wanted: Vec<String> = distinct_roots(asked).iter().map(|root| root.to_string_lossy().into_owned()).collect();
+        if file.roots()? != wanted {
+            return None;
+        }
+        let roots: Vec<PathBuf> = file.roots()?.into_iter().map(PathBuf::from).collect();
+        let live = file.u64()?;
+        let count = usize::try_from(file.u64()?).ok()?;
+        let names_len = usize::try_from(file.u64()?).ok()?;
+        if count >= NONE as usize || names_len > u32::MAX as usize || file.0.len() != count.checked_mul(12)?.checked_add(names_len)? {
+            return None;
+        }
+        let mut entries = Vec::with_capacity(count);
+        for (i, raw) in file.take(count * 12)?.chunks_exact(12).enumerate() {
+            let entry = Entry {
+                name_off: u32::from_le_bytes(raw[0..4].try_into().ok()?),
+                parent: u32::from_le_bytes(raw[4..8].try_into().ok()?),
+                name_len: u16::from_le_bytes(raw[8..10].try_into().ok()?),
+                flags: raw[10],
+            };
+            let is_root = entry.flags & F_ROOT != 0;
+            let placed = if is_root { entry.parent == NONE } else { entry.parent == NONE || (entry.parent as usize) < i };
+            if is_root != (i < roots.len()) || !placed || entry.name_off as usize + entry.name_len as usize > names_len {
+                return None;
+            }
+            entries.push(entry);
+        }
+        if live > count as u64 {
+            return None;
+        }
+        Some(Data { roots, entries, names: file.0.to_vec(), live })
+    }
+
     fn name(&self, entry: &Entry) -> &[u8] {
         &self.names[entry.name_off as usize..][..entry.name_len as usize]
     }
@@ -1159,6 +1320,53 @@ mod tests {
         index.build(vec![tree.root.clone()], || {});
         wait_ready(&index);
         index
+    }
+
+    #[test]
+    fn the_index_is_kept_between_runs() {
+        let tree = Tree::new("kept", &["docs/", "docs/report.txt", "docs/deep/", "docs/deep/photo.jpg", "notes.md"]);
+        let store = std::env::temp_dir().join(format!("blitz-index-test-{}-kept.bin", std::process::id()));
+        let _ = fs::remove_file(&store);
+        let roots = vec![tree.root.clone()];
+
+        // The first run scans, and leaves the file behind.
+        let first = Index::new();
+        first.build_kept(roots.clone(), Some(store.clone()), || {});
+        let entries = wait_ready(&first);
+        let deadline = Instant::now() + Duration::from_secs(30);
+        while !store.exists() {
+            assert!(Instant::now() < deadline, "the index file was not written");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        // (The file appears under its name only when it is complete.)
+        let bytes = fs::read(&store).unwrap();
+
+        // The next run has all of it without scanning anything.
+        let second = Index::new();
+        assert!(second.inner.load(&store, &roots));
+        assert!(second.built());
+        assert_eq!(second.inner.entries.load(Ordering::Relaxed), entries);
+        assert_eq!(names(&second, "photo"), ["photo.jpg"]);
+        assert_eq!(second.search("report", 10)[0].path, tree.path("docs/report.txt"));
+        assert_eq!(sorted(names(&second, "o")), sorted(names(&first, "o")));
+        // What changes afterwards is taken in as usual.
+        tree.add("docs/deep/later.txt");
+        second.note_created(&tree.path("docs/deep/later.txt"), false);
+        assert_eq!(names(&second, "later"), ["later.txt"]);
+
+        // A file made for other folders is not taken, nor one that is damaged.
+        let other = Index::new();
+        assert!(!other.inner.load(&store, &[tree.path("docs")]));
+        assert!(!other.built());
+        assert!(Data::from_bytes(&bytes[..bytes.len() - 1], &roots).is_none());
+        assert!(Data::from_bytes(&bytes[..40], &roots).is_none());
+        assert!(Data::from_bytes(b"something else entirely", &roots).is_none());
+        let mut wrong = bytes.clone();
+        // An entry that names a parent behind itself would send a search in circles.
+        let entries_at = bytes.len() - first.inner.data.read().unwrap().names.len() - first.inner.data.read().unwrap().entries.len() * 12;
+        wrong[entries_at + 12 + 4..entries_at + 12 + 8].copy_from_slice(&7u32.to_le_bytes());
+        assert!(Data::from_bytes(&wrong, &roots).is_none());
+        let _ = fs::remove_file(&store);
     }
 
     /// The file names found, in the order returned.

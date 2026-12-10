@@ -350,8 +350,67 @@ pub fn open_with(path: &Path) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
+        // There is no chooser to show: the programs are listed in the menu (`file_openers`).
         let _ = path;
-        Err("Open with is not available on this system yet.".to_string())
+        Err("Pick a program from the Open with menu.".to_string())
+    }
+}
+
+/// What this desktop knows about file types, icons and programs. Read once,
+/// from a few dozen small files; `App::new` makes the first call on a
+/// background thread.
+#[cfg(unix)]
+pub fn desktop() -> &'static crate::xdg::Desktop {
+    static DESKTOP: std::sync::OnceLock<crate::xdg::Desktop> = std::sync::OnceLock::new();
+    DESKTOP.get_or_init(crate::xdg::system)
+}
+
+/// Starts a program and lets it run on its own.
+#[cfg(unix)]
+fn launch(command: Option<Vec<String>>) -> Result<(), String> {
+    use std::process::{Command, Stdio};
+    let Some((program, arguments)) = command.as_deref().and_then(|c| c.split_first()) else {
+        return Err("That program is not installed any more.".to_string());
+    };
+    let child = Command::new(program).args(arguments).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn();
+    match child {
+        Ok(mut child) => {
+            // Someone has to take note when it ends, or the system keeps its remains around.
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
+        Err(e) => Err(format!("Could not start {program}: {e}")),
+    }
+}
+
+/// The programs installed for opening a file with this name: a number to
+/// give to [`open_file_with`], and the program's name. Windows shows its own
+/// chooser instead ([`open_with`]), so the list is empty there.
+pub fn file_openers(name: &str) -> Vec<(usize, &'static str)> {
+    #[cfg(unix)]
+    {
+        let desktop = desktop();
+        desktop.apps_for_file(name).into_iter().map(|index| (index, desktop.apps[index].name.as_str())).collect()
+    }
+    #[cfg(windows)]
+    {
+        let _ = name;
+        Vec::new()
+    }
+}
+
+/// Opens a file with a program from [`file_openers`].
+pub fn open_file_with(path: &Path, opener: usize) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        launch(desktop().command(opener, path))
+    }
+    #[cfg(windows)]
+    {
+        let _ = (path, opener);
+        Err("Use Open with… to pick a program.".to_string())
     }
 }
 
@@ -360,8 +419,8 @@ pub fn open_with(path: &Path) -> Result<(), String> {
 pub struct FolderOpener {
     /// As the system words it in its own right-click menu.
     pub label: String,
-    /// The system's name for the command.
-    #[cfg_attr(unix, allow(dead_code))]
+    /// The system's name for the command; on Linux, the program's place in
+    /// the desktop's list.
     verb: String,
 }
 
@@ -381,7 +440,8 @@ pub fn folder_openers() -> &'static [FolderOpener] {
         }
         #[cfg(unix)]
         {
-            Vec::new()
+            let desktop = desktop();
+            desktop.apps_for("inode/directory").into_iter().map(|index| FolderOpener { label: desktop.apps[index].name.clone(), verb: index.to_string() }).collect()
         }
     })
 }
@@ -404,8 +464,7 @@ pub fn open_folder_with(path: &Path, opener: usize) -> Result<(), String> {
     }
     #[cfg(unix)]
     {
-        let _ = (path, opener);
-        Err("Open with is not available on this system yet.".to_string())
+        launch(opener.verb.parse().ok().and_then(|index| desktop().command(index, path)))
     }
 }
 

@@ -3,8 +3,9 @@
 //! A path such as `C:\stuff\pack.zip\docs` does not exist on disk: `pack.zip`
 //! is a file. [`locate`] splits such a path into the archive file and the
 //! folder inside it, and [`entries`] produces the listing for that folder
-//! from the archive's table of contents. Archives are read-only here: items
-//! can be opened, copied out and extracted, never changed in place.
+//! from the archive's table of contents. Items can be opened, copied out and
+//! extracted; in a zip they can also be added, renamed and removed (see
+//! `archive::change`). Every other kind of archive is read-only here.
 
 use std::collections::HashMap;
 use std::io;
@@ -75,6 +76,11 @@ fn listing(file: &Path) -> io::Result<Arc<Vec<Item>>> {
         cache.remove(0);
     }
     Ok(items)
+}
+
+/// Forgets the table of contents kept for `file`, which is about to change.
+pub fn forget(file: &Path) {
+    LISTINGS.lock().unwrap_or_else(|e| e.into_inner()).retain(|(f, _, _)| f != file);
 }
 
 /// The listing of one folder inside an archive. Folders come with the total

@@ -87,6 +87,49 @@ fn other(e: impl std::fmt::Display) -> io::Error {
     io::Error::other(e.to_string())
 }
 
+// ---------------------------------------------------------------------------
+// Passwords
+// ---------------------------------------------------------------------------
+
+/// How an error reads when an archive wants a password that was not given.
+const NEEDS_PASSWORD: &str = "this archive is protected by a password";
+/// How an error reads when the password given does not open the archive.
+const WRONG_PASSWORD: &str = "the password is not the right one for this archive";
+
+/// The passwords typed for archives, by the archive's path. They are kept in
+/// memory only, until the program closes.
+fn passwords() -> &'static Mutex<HashMap<PathBuf, String>> {
+    static PASSWORDS: OnceLock<Mutex<HashMap<PathBuf, String>>> = OnceLock::new();
+    PASSWORDS.get_or_init(Default::default)
+}
+
+/// Remembers the password to use for `archive` from now on (zip and 7z).
+pub fn set_password(archive: &Path, password: &str) {
+    passwords().lock().unwrap_or_else(|e| e.into_inner()).insert(archive.to_path_buf(), password.to_string());
+}
+
+fn password_for(archive: &Path) -> Option<String> {
+    passwords().lock().unwrap_or_else(|e| e.into_inner()).get(archive).cloned()
+}
+
+/// Whether an error message (from listing, unpacking or opening) says that
+/// the archive is waiting for a password: `Some(false)` if none was given,
+/// `Some(true)` if the one given is wrong.
+pub fn wants_password(message: &str) -> Option<bool> {
+    if message.contains(WRONG_PASSWORD) {
+        Some(true)
+    } else if message.contains(NEEDS_PASSWORD) {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+/// The error for an archive that could not be decrypted.
+fn locked(archive: &Path) -> io::Error {
+    other(if password_for(archive).is_some() { WRONG_PASSWORD } else { NEEDS_PASSWORD })
+}
+
 fn format_at(archive: &Path) -> io::Result<Format> {
     let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     format_of(&name).ok_or_else(|| other("not an archive this app can open"))
@@ -303,11 +346,24 @@ fn list_tar<R: Read>(reader: R) -> io::Result<Vec<Item>> {
     Ok(items)
 }
 
+/// The password to hand to the 7z reader for `archive`.
+fn sevenz_password(archive: &Path) -> sevenz_rust2::Password {
+    password_for(archive).map_or_else(sevenz_rust2::Password::empty, |password| sevenz_rust2::Password::new(&password))
+}
+
+/// Explains a 7z error; one about the password depends on whether `archive` was given one.
+fn sevenz_error_at(archive: &Path) -> impl Fn(sevenz_rust2::Error) -> io::Error + '_ {
+    move |e| match e {
+        sevenz_rust2::Error::PasswordRequired | sevenz_rust2::Error::MaybeBadPassword(_) => locked(archive),
+        e => sevenz_error(e),
+    }
+}
+
 fn sevenz_error(e: sevenz_rust2::Error) -> io::Error {
     use sevenz_rust2::Error as E;
     match e {
         E::Io(e, _) | E::FileOpen(e, _) => e,
-        E::PasswordRequired | E::MaybeBadPassword(_) => other("this archive is protected by a password, which is not supported"),
+        E::PasswordRequired | E::MaybeBadPassword(_) => other(NEEDS_PASSWORD),
         E::UnsupportedCompressionMethod(method) => other(format!("this archive is packed with a method that is not supported ({method})")),
         E::BadSignature(_) => other("not a 7z archive"),
         e => other(format!("damaged or unsupported 7z archive ({e})")),
@@ -316,7 +372,8 @@ fn sevenz_error(e: sevenz_rust2::Error) -> io::Error {
 
 fn list_7z(archive: &Path) -> io::Result<Vec<Item>> {
     // Only the index at the end of the file is read; nothing is decompressed.
-    let parsed = sevenz_rust2::Archive::read(&mut open(archive)?, &sevenz_rust2::Password::empty()).map_err(sevenz_error)?;
+    // (An archive may hide even its list of names behind the password.)
+    let parsed = sevenz_rust2::Archive::read(&mut open(archive)?, &sevenz_password(archive)).map_err(sevenz_error_at(archive))?;
     // Entries flagged as "anti-items" (deletion marks, meant for updating an
     // older archive) are shown like any other empty file or folder, here and
     // when unpacking. Leaving them out would be more exact, but archives
@@ -352,10 +409,19 @@ fn extract_unguarded(archive: &Path, dest: &Path, cancel: &AtomicBool, done_byte
         // `inner` went through `clean`, so the joined path cannot leave `dest`.
         _ => unpack(format, archive, &mut |inner: &str, _: bool| Ok(vec![dest.join(inner)]), cancel, done_bytes),
     };
-    if result.is_err() {
+    match &result {
+        // Stopped at a password: what came out before that point goes away
+        // again, so that trying once more with the password starts clean. The
+        // folder was made by this very call, so all that is in it is its own.
+        Err(e) if wants_password(&e.to_string()).is_some() => {
+            let _ = fs::remove_dir_all(dest);
+        }
         // Do not leave an empty folder behind when the archive could not even
-        // be opened. This call only ever removes an empty folder.
-        let _ = fs::remove_dir(dest);
+        // be opened. This only ever removes an empty folder.
+        Err(_) => {
+            let _ = fs::remove_dir(dest);
+        }
+        Ok(()) => {}
     }
     result
 }
@@ -534,6 +600,7 @@ fn unpack(format: Format, archive: &Path, route: &mut Route, cancel: &AtomicBool
 
 fn unpack_zip(archive: &Path, route: &mut Route, cancel: &AtomicBool, done_bytes: &AtomicU64) -> io::Result<()> {
     let mut zip = zip::ZipArchive::new(open(archive)?).map_err(other)?;
+    let password = password_for(archive);
     for i in 0..zip.len() {
         if stopped(cancel) {
             return Ok(());
@@ -551,10 +618,24 @@ fn unpack_zip(archive: &Path, route: &mut Route, cancel: &AtomicBool, done_bytes
             make_folders(&targets)?;
             continue;
         }
-        let mut entry = zip.by_index(i).map_err(other)?;
+        // A zip protects its files one by one, and only their contents.
+        let encrypted = zip.by_index_raw(i).map_err(other)?.encrypted();
+        let mut entry = match (&password, encrypted) {
+            (_, false) => zip.by_index(i).map_err(other)?,
+            (None, true) => return Err(locked(archive)),
+            (Some(password), true) => zip.by_index_decrypt(i, password.as_bytes()).map_err(|e| match e {
+                zip::result::ZipError::InvalidPassword => locked(archive),
+                e => other(e),
+            })?,
+        };
         let modified = zip_time(&entry);
-        if !pour(&mut entry, &targets, modified, cancel, done_bytes)? {
-            return Ok(());
+        match pour(&mut entry, &targets, modified, cancel, done_bytes) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            // The older kind of zip protection notices a wrong password only
+            // when the unpacked file does not add up.
+            Err(e) if encrypted && e.to_string().to_lowercase().contains("checksum") => return Err(locked(archive)),
+            Err(e) => return Err(e),
         }
     }
     Ok(())
@@ -628,8 +709,8 @@ fn extract_tar<R: Read>(reader: io::Result<R>, dest: &Path, cancel: &AtomicBool,
 
 fn unpack_7z(archive: &Path, route: &mut Route, cancel: &AtomicBool, done_bytes: &AtomicU64) -> io::Result<()> {
     let mut source = open(archive)?;
-    let password = sevenz_rust2::Password::empty();
-    let parsed = sevenz_rust2::Archive::read(&mut source, &password).map_err(sevenz_error)?;
+    let password = sevenz_password(archive);
+    let parsed = sevenz_rust2::Archive::read(&mut source, &password).map_err(sevenz_error_at(archive))?;
 
     // A 7z keeps its files in compressed blocks; a block can only be decoded
     // from its start. So every entry's destination is decided first, from the
@@ -689,7 +770,7 @@ fn unpack_7z(archive: &Path, route: &mut Route, cancel: &AtomicBool, done_bytes:
                 left = left.saturating_sub(1);
                 Ok(left > 0)
             })
-            .map_err(sevenz_error)?;
+            .map_err(sevenz_error_at(archive))?;
     }
     Ok(())
 }
@@ -1171,13 +1252,30 @@ fn rar_extract_items(
 // Packing
 // ---------------------------------------------------------------------------
 
-/// Packs `sources` (files and whole folders) into a new zip at `target`.
-pub fn compress(sources: &[PathBuf], target: &Path, cancel: &AtomicBool, done_bytes: &AtomicU64) -> io::Result<()> {
-    use zip::write::SimpleFileOptions;
-    let file = fs::OpenOptions::new().write(true).create_new(true).open(target)?;
-    let mut zip = zip::ZipWriter::new(BufWriter::new(file));
-    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+/// The formats Blitz can write, with the ending each gives a new archive.
+pub const PACK_FORMATS: [(Format, &str); 3] = [(Format::Zip, ".zip"), (Format::TarGz, ".tar.gz"), (Format::SevenZ, ".7z")];
 
+/// Packs `sources` (files and whole folders) into a new archive at `target`,
+/// in the format its name asks for: zip, tar.gz or 7z.
+pub fn compress(sources: &[PathBuf], target: &Path, cancel: &AtomicBool, done_bytes: &AtomicU64) -> io::Result<()> {
+    let format = format_at(target)?;
+    let file = fs::OpenOptions::new().write(true).create_new(true).open(target)?;
+    match format {
+        Format::Zip => pack_zip(sources, target, file, cancel, done_bytes),
+        Format::TarGz => pack_tar_gz(sources, target, file, cancel, done_bytes),
+        Format::SevenZ => pack_7z(sources, target, file, cancel, done_bytes),
+        Format::Tar | Format::Rar => {
+            drop(file);
+            let _ = fs::remove_file(target);
+            Err(other("Blitz cannot write this kind of archive"))
+        }
+    }
+}
+
+/// Walks `sources` with everything inside them and hands each folder and
+/// file to `add` with its name inside the archive ("docs/notes/a.txt").
+/// Links and other special files are left out.
+fn each_source(sources: &[PathBuf], target: &Path, cancel: &AtomicBool, add: &mut dyn FnMut(&Path, &str, &fs::Metadata) -> io::Result<()>) -> io::Result<()> {
     // (path on disk, name inside the archive)
     let mut pending: Vec<(PathBuf, String)> = sources
         .iter()
@@ -1192,17 +1290,340 @@ pub fn compress(sources: &[PathBuf], target: &Path, cancel: &AtomicBool, done_by
         }
         let meta = fs::symlink_metadata(&path)?;
         if meta.is_dir() {
-            zip.add_directory(format!("{name}/"), options).map_err(other)?;
+            add(&path, &name, &meta)?;
             for child in fs::read_dir(&path)?.flatten() {
                 pending.push((child.path(), format!("{name}/{}", child.file_name().to_string_lossy())));
             }
         } else if meta.is_file() {
-            zip.start_file(name, options).map_err(other)?;
-            let n = io::copy(&mut BufReader::new(File::open(&path)?), &mut zip)?;
-            done_bytes.fetch_add(n, Ordering::Relaxed);
+            add(&path, &name, &meta)?;
         }
     }
+    Ok(())
+}
+
+/// A file being read into an archive: counts what has been read, for the
+/// progress bar, and stops with an error once the work is cancelled.
+struct Counted<'a> {
+    file: BufReader<File>,
+    done_bytes: &'a AtomicU64,
+    cancel: &'a AtomicBool,
+}
+
+impl<'a> Counted<'a> {
+    fn open(path: &Path, cancel: &'a AtomicBool, done_bytes: &'a AtomicU64) -> io::Result<Self> {
+        Ok(Counted { file: BufReader::new(File::open(path)?), done_bytes, cancel })
+    }
+}
+
+impl Read for Counted<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.cancel.load(Ordering::Relaxed) {
+            return Err(other("cancelled"));
+        }
+        let n = self.file.read(buf)?;
+        self.done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+/// A cancelled pack is not a failure: the caller removes the half-written archive.
+fn unless_cancelled(result: io::Result<()>, cancel: &AtomicBool) -> io::Result<()> {
+    if cancel.load(Ordering::Relaxed) { Ok(()) } else { result }
+}
+
+fn pack_zip(sources: &[PathBuf], target: &Path, file: File, cancel: &AtomicBool, done_bytes: &AtomicU64) -> io::Result<()> {
+    use zip::write::SimpleFileOptions;
+    let mut zip = zip::ZipWriter::new(BufWriter::new(file));
+    // Files of 4 GB and more need the large-file form of the format.
+    let options = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let packed = each_source(sources, target, cancel, &mut |path, name, meta| {
+        let options = options.last_modified_time(zip_date(meta));
+        if meta.is_dir() {
+            zip.add_directory(format!("{name}/"), options).map_err(other)?;
+        } else {
+            zip.start_file(name, options.large_file(meta.len() >= u32::MAX as u64)).map_err(other)?;
+            io::copy(&mut Counted::open(path, cancel, done_bytes)?, &mut zip)?;
+        }
+        Ok(())
+    });
+    unless_cancelled(packed, cancel)?;
     zip.finish().map_err(other)?;
+    Ok(())
+}
+
+/// A file's date the way a zip records it: local time, in two-second steps.
+fn zip_date(meta: &fs::Metadata) -> zip::DateTime {
+    meta.modified().map_or_else(|_| zip::DateTime::default_for_write(), zip_moment)
+}
+
+fn zip_moment(moment: SystemTime) -> zip::DateTime {
+    use chrono::{Datelike, Timelike};
+    let local = chrono::DateTime::<chrono::Local>::from(moment);
+    let year = u16::try_from(local.year()).unwrap_or(1980);
+    zip::DateTime::from_date_and_time(year, local.month() as u8, local.day() as u8, local.hour() as u8, local.minute() as u8, local.second() as u8)
+        .unwrap_or_else(|_| zip::DateTime::default_for_write())
+}
+
+// ---------------------------------------------------------------------------
+// Changing a zip
+// ---------------------------------------------------------------------------
+
+/// One change to the contents of a zip archive. Paths inside the archive are
+/// written as `list` gives them.
+#[derive(Clone)]
+pub enum Change {
+    /// Put these files and folders, with all they hold, into `folder` ("" is
+    /// the top level). A name that is taken gets a number: "a (2).txt".
+    Add { sources: Vec<PathBuf>, folder: String },
+    /// Take these items out; a folder goes with everything below it.
+    Remove(Vec<String>),
+    /// Give the item `from` the path `to`; for a folder, everything below it follows.
+    Rename { from: String, to: String },
+    /// Make an empty folder.
+    NewFolder(String),
+}
+
+/// Whether the contents of an archive with this name can be changed.
+pub fn can_change(name: &str) -> bool {
+    format_of(name) == Some(Format::Zip)
+}
+
+/// Applies `change` to the zip `archive`. Returns the paths (inside the
+/// archive) of what was added or renamed, for the caller to point at.
+///
+/// The archive is never written to directly. A new one is put together
+/// beside it, the entries that stay copied over as they are (still
+/// compressed, still protected), and only once it is complete does it take
+/// the place of the old one. An error or a cancel leaves the archive as it was.
+pub fn change(archive: &Path, change: &Change, cancel: &AtomicBool, done_bytes: &AtomicU64) -> io::Result<Vec<String>> {
+    guarded(|| change_unguarded(archive, change, cancel, done_bytes))
+}
+
+fn change_unguarded(archive: &Path, change: &Change, cancel: &AtomicBool, done_bytes: &AtomicU64) -> io::Result<Vec<String>> {
+    if format_at(archive)? != Format::Zip {
+        return Err(other("only zip archives can be changed"));
+    }
+    let name = archive.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let draft = archive.with_file_name(format!(".{name}.blitz-{}.tmp", std::process::id()));
+    let file = fs::OpenOptions::new().read(true).write(true).create_new(true).open(&draft)?;
+    // The reader is closed inside `rewrite_zip`: on Windows a file that is
+    // still open cannot be replaced.
+    let made = match rewrite_zip(archive, &draft, file, change, cancel, done_bytes) {
+        Ok(made) if !stopped(cancel) => made,
+        // A cancel may also surface as an error from deep inside the copying.
+        _ if stopped(cancel) => {
+            let _ = fs::remove_file(&draft);
+            return Ok(Vec::new());
+        }
+        Ok(made) => made,
+        Err(e) => {
+            let _ = fs::remove_file(&draft);
+            return Err(e);
+        }
+    };
+    if let Ok(meta) = fs::metadata(archive) {
+        let _ = fs::set_permissions(&draft, meta.permissions());
+    }
+    // Something may be reading the archive at this very moment (a listing, a
+    // virus scanner); that passes, so a refusal is tried again a few times.
+    let mut tries = 0;
+    loop {
+        match fs::rename(&draft, archive) {
+            Ok(()) => return Ok(made),
+            Err(e) if e.kind() == io::ErrorKind::PermissionDenied && tries < 10 => {
+                tries += 1;
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(e) => {
+                let _ = fs::remove_file(&draft);
+                return Err(e);
+            }
+        }
+    }
+}
+
+/// "name (2).ext" for the n-th try at a free name.
+fn numbered(name: &str, n: u32) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(dot) if dot > 0 => name.split_at(dot),
+        _ => (name, ""),
+    };
+    format!("{stem} ({n}){ext}")
+}
+
+fn rewrite_zip(archive: &Path, draft: &Path, file: File, change: &Change, cancel: &AtomicBool, done_bytes: &AtomicU64) -> io::Result<Vec<String>> {
+    use zip::write::SimpleFileOptions;
+    let mut source = File::open(archive)?;
+    let contents = crate::zipedit::read(&mut source)?;
+
+    // Each entry's clean path (None for one that would leave the archive:
+    // those are carried over untouched) and whether it is a folder.
+    let entries: Vec<(Option<String>, bool)> = contents
+        .records
+        .iter()
+        .map(|record| {
+            let name = record.name();
+            (clean(&name), name.ends_with(['/', '\\']))
+        })
+        .collect();
+    // Every path in use, the folders that are only implied included.
+    let mut taken: HashSet<String> = HashSet::new();
+    for (path, _) in &entries {
+        let Some(path) = path else { continue };
+        for end in path.match_indices('/').map(|(slash, _)| slash).chain([path.len()]) {
+            taken.insert(path[..end].to_string());
+        }
+    }
+    let proper = |path: &str| clean(path).filter(|c| c == path).ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, format!("\"{path}\" is not a path inside an archive")));
+    // Whether `path` is `root` itself or something below it.
+    let within = |path: &str, root: &str| path.strip_prefix(root).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+    let in_the_way = || io::Error::new(io::ErrorKind::AlreadyExists, "something with that name is already in the archive");
+
+    match change {
+        Change::Rename { from, to } => {
+            proper(to)?;
+            if !taken.contains(from) {
+                return Err(not_in_archive(from));
+            }
+            if taken.contains(to) {
+                return Err(in_the_way());
+            }
+        }
+        Change::NewFolder(path) => {
+            proper(path)?;
+            if taken.contains(path) {
+                return Err(in_the_way());
+            }
+        }
+        Change::Add { folder, .. } if !folder.is_empty() => {
+            proper(folder)?;
+        }
+        Change::Add { .. } | Change::Remove(_) => {}
+    }
+
+    // What is added to a protected archive is protected the same way; adding
+    // it readable by anyone, without a word, would be a nasty surprise. So
+    // the password must be known, and be the right one.
+    let mut secret = None;
+    if matches!(change, Change::Add { .. })
+        && let Some(protected) = contents.records.iter().find(|record| record.encrypted())
+    {
+        let password = password_for(archive).ok_or_else(|| locked(archive))?;
+        let mut zip = zip::ZipArchive::new(open(archive)?).map_err(other)?;
+        match zip.by_name_decrypt(&protected.name(), password.as_bytes()) {
+            Ok(_) => {}
+            Err(zip::result::ZipError::InvalidPassword) => return Err(locked(archive)),
+            Err(e) => return Err(other(e)),
+        }
+        secret = Some(password);
+    }
+
+    // The entries that stay move over as the bytes they are.
+    let mut out = crate::zipedit::Splice::new(file);
+    for (record, (path, is_dir)) in contents.records.iter().zip(&entries) {
+        if stopped(cancel) {
+            return Ok(Vec::new());
+        }
+        let renamed = match (change, path) {
+            (Change::Remove(gone), Some(path)) if gone.iter().any(|root| within(path, root)) => continue,
+            (Change::Rename { from, to }, Some(path)) if within(path, from) => Some(format!("{to}{}{}", &path[from.len()..], if *is_dir { "/" } else { "" })),
+            _ => None,
+        };
+        out.copy(&mut source, record, renamed.as_deref(), cancel, done_bytes)?;
+    }
+    drop(source);
+
+    // What is new is written behind them by the zip library.
+    let plain = SimpleFileOptions::default().compression_method(zip::CompressionMethod::Deflated);
+    let mut made = Vec::new();
+    match change {
+        Change::Remove(_) => {}
+        Change::Rename { to, .. } => made.push(to.clone()),
+        Change::NewFolder(path) => {
+            out.append_with(|file| {
+                let mut zip = zip::ZipWriter::new(BufWriter::new(file));
+                zip.add_directory(format!("{path}/"), plain.last_modified_time(zip_moment(SystemTime::now()))).map_err(other)?;
+                zip.finish().map_err(other)?.flush()
+            })?;
+            made.push(path.clone());
+        }
+        Change::Add { sources, folder } => {
+            let prefix = if folder.is_empty() { String::new() } else { format!("{folder}/") };
+            out.append_with(|file| {
+                let mut zip = zip::ZipWriter::new(BufWriter::new(file));
+                for source in sources {
+                    let Some(name) = source.file_name().map(|n| n.to_string_lossy().into_owned()) else { continue };
+                    if source == archive || !fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir() || meta.is_file()) {
+                        continue;
+                    }
+                    // A free name for the item itself; what is below it keeps its names.
+                    let mut landing = format!("{prefix}{name}");
+                    let mut n = 2;
+                    while taken.contains(&landing) {
+                        landing = format!("{prefix}{}", numbered(&name, n));
+                        n += 1;
+                    }
+                    taken.insert(landing.clone());
+                    let packed = each_source(std::slice::from_ref(source), archive, cancel, &mut |path, inner, meta| {
+                        if path == draft {
+                            return Ok(()); // the archive being written is not part of what goes into it
+                        }
+                        let inner = format!("{landing}{}", &inner[name.len()..]);
+                        let options = plain.last_modified_time(zip_date(meta));
+                        if meta.is_dir() {
+                            zip.add_directory(format!("{inner}/"), options).map_err(other)?;
+                        } else {
+                            let options = options.large_file(meta.len() >= u32::MAX as u64);
+                            match &secret {
+                                Some(password) => zip.start_file(inner, options.with_aes_encryption(zip::AesMode::Aes256, password)),
+                                None => zip.start_file(inner, options),
+                            }
+                            .map_err(other)?;
+                            io::copy(&mut Counted::open(path, cancel, done_bytes)?, &mut zip)?;
+                        }
+                        Ok(())
+                    });
+                    packed?;
+                    made.push(landing);
+                }
+                zip.finish().map_err(other)?.flush()
+            })?;
+        }
+    }
+    out.finish(&contents.comment)?;
+    Ok(made)
+}
+
+fn pack_tar_gz(sources: &[PathBuf], target: &Path, file: File, cancel: &AtomicBool, done_bytes: &AtomicU64) -> io::Result<()> {
+    let packer = flate2::write::GzEncoder::new(BufWriter::new(file), flate2::Compression::default());
+    let mut tar = tar::Builder::new(packer);
+    let packed = each_source(sources, target, cancel, &mut |path, name, meta| {
+        let mut header = tar::Header::new_gnu();
+        header.set_metadata(meta);
+        if meta.is_dir() {
+            tar.append_data(&mut header, format!("{name}/"), io::empty())
+        } else {
+            tar.append_data(&mut header, name, Counted::open(path, cancel, done_bytes)?)
+        }
+    });
+    unless_cancelled(packed, cancel)?;
+    tar.into_inner()?.finish()?.flush()
+}
+
+fn pack_7z(sources: &[PathBuf], target: &Path, file: File, cancel: &AtomicBool, done_bytes: &AtomicU64) -> io::Result<()> {
+    use sevenz_rust2::{ArchiveEntry, ArchiveWriter};
+    let mut writer = ArchiveWriter::new(file).map_err(sevenz_error)?;
+    let packed = each_source(sources, target, cancel, &mut |path, name, meta| {
+        let entry = ArchiveEntry::from_path(path, name.to_string());
+        if meta.is_dir() {
+            writer.push_archive_entry(entry, None::<&[u8]>).map_err(sevenz_error)?;
+        } else {
+            writer.push_archive_entry(entry, Some(Counted::open(path, cancel, done_bytes)?)).map_err(sevenz_error)?;
+        }
+        Ok(())
+    });
+    unless_cancelled(packed, cancel)?;
+    writer.finish()?;
     Ok(())
 }
 
@@ -1417,6 +1838,215 @@ mod tests {
         assert_eq!(parse_local("????-??-??", "??:??"), NO_DATE);
         assert_eq!(parse_local("2024-13-40", "09:30"), NO_DATE);
         assert_eq!(parse_local("", ""), NO_DATE);
+    }
+
+    #[test]
+    fn changing_a_zip() {
+        use std::io::Write as _;
+        let d = std::env::temp_dir().join(format!("blitz-change-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(d.join("in/photos/2024")).unwrap();
+        fs::write(d.join("in/photos/2024/a.jpg"), vec![7u8; 30_000]).unwrap();
+        fs::write(d.join("in/notes.txt"), "the notes").unwrap();
+        fs::write(d.join("in/more.txt"), "more").unwrap();
+        let (cancel, bytes) = (AtomicBool::new(false), AtomicU64::new(0));
+        let archive = d.join("pack.zip");
+        compress(&[d.join("in/photos"), d.join("in/notes.txt")], &archive, &cancel, &bytes).unwrap();
+        assert!(can_change("pack.zip") && !can_change("pack.7z") && !can_change("pack.tar.gz"));
+        let paths = |archive: &Path| list(archive).unwrap().into_iter().map(|item| item.path).collect::<HashSet<String>>();
+        let set = |names: &[&str]| names.iter().map(|n| n.to_string()).collect::<HashSet<String>>();
+        let read = |inner: &str| {
+            let out = d.join(format!("out-{}", inner.replace('/', "_")));
+            let _ = fs::remove_dir_all(&out);
+            fs::create_dir_all(&out).unwrap();
+            let made = extract_items(&archive, &[inner.to_string()], &out, &cancel, &bytes).unwrap();
+            fs::read(&made[0]).unwrap()
+        };
+
+        // The date of a packed file is its own, not the day it was packed.
+        let listed = list(&archive).unwrap();
+        let on_disk = fs::metadata(d.join("in/notes.txt")).unwrap().modified().unwrap().duration_since(SystemTime::UNIX_EPOCH).unwrap().as_secs() as i64;
+        assert!((item(&listed, "notes.txt").modified - on_disk).abs() <= 2);
+
+        // Adding: into a folder, and a name that is taken gets a number.
+        let made = change(&archive, &Change::Add { sources: vec![d.join("in/more.txt")], folder: "photos".into() }, &cancel, &bytes).unwrap();
+        assert_eq!(made, ["photos/more.txt"]);
+        let made = change(&archive, &Change::Add { sources: vec![d.join("in/notes.txt"), d.join("in/photos")], folder: String::new() }, &cancel, &bytes).unwrap();
+        assert_eq!(made, ["notes (2).txt", "photos (2)"]);
+        assert_eq!(
+            paths(&archive),
+            set(&["photos", "photos/2024", "photos/2024/a.jpg", "photos/more.txt", "notes.txt", "notes (2).txt", "photos (2)", "photos (2)/2024", "photos (2)/2024/a.jpg"])
+        );
+        assert_eq!(read("photos (2)/2024/a.jpg"), vec![7u8; 30_000]);
+        assert_eq!(read("notes.txt"), b"the notes");
+
+        // Renaming a folder takes along what is in it; a taken name is refused.
+        change(&archive, &Change::Rename { from: "photos".into(), to: "pictures".into() }, &cancel, &bytes).unwrap();
+        change(&archive, &Change::Rename { from: "pictures/2024/a.jpg".into(), to: "pictures/2024/first.jpg".into() }, &cancel, &bytes).unwrap();
+        assert!(change(&archive, &Change::Rename { from: "notes.txt".into(), to: "pictures".into() }, &cancel, &bytes).is_err());
+        assert!(change(&archive, &Change::Rename { from: "nothing".into(), to: "x".into() }, &cancel, &bytes).is_err());
+        assert!(change(&archive, &Change::Rename { from: "notes.txt".into(), to: "../out.txt".into() }, &cancel, &bytes).is_err());
+        assert_eq!(read("pictures/2024/first.jpg"), vec![7u8; 30_000]);
+
+        // A new folder, and taking things out.
+        change(&archive, &Change::NewFolder("pictures/empty".into()), &cancel, &bytes).unwrap();
+        assert!(change(&archive, &Change::NewFolder("pictures/empty".into()), &cancel, &bytes).is_err());
+        change(&archive, &Change::Remove(vec!["photos (2)".into(), "notes.txt".into()]), &cancel, &bytes).unwrap();
+        assert_eq!(paths(&archive), set(&["pictures", "pictures/2024", "pictures/2024/first.jpg", "pictures/more.txt", "pictures/empty", "notes (2).txt"]));
+
+        // A cancelled change leaves the archive as it was, and no draft beside it.
+        let before = fs::read(&archive).unwrap();
+        cancel.store(true, Ordering::Relaxed);
+        change(&archive, &Change::Remove(vec!["pictures".into()]), &cancel, &bytes).unwrap();
+        cancel.store(false, Ordering::Relaxed);
+        assert_eq!(fs::read(&archive).unwrap(), before);
+        assert_eq!(fs::read_dir(&d).unwrap().flatten().filter(|e| e.file_name().to_string_lossy().ends_with(".tmp")).count(), 0);
+
+        // In a protected zip the files that stay remain protected, and what is
+        // added is protected with the same password, which has to be known.
+        let locked_zip = d.join("locked.zip");
+        let mut zip = zip::ZipWriter::new(File::create(&locked_zip).unwrap());
+        zip.start_file("secret.txt", zip::write::SimpleFileOptions::default().with_aes_encryption(zip::AesMode::Aes256, "sesame")).unwrap();
+        zip.write_all(b"hidden").unwrap();
+        zip.finish().unwrap();
+        let add = Change::Add { sources: vec![d.join("in/more.txt")], folder: String::new() };
+        assert_eq!(wants_password(&change(&locked_zip, &add, &cancel, &bytes).unwrap_err().to_string()), Some(false));
+        set_password(&locked_zip, "wrong");
+        assert_eq!(wants_password(&change(&locked_zip, &add, &cancel, &bytes).unwrap_err().to_string()), Some(true));
+        set_password(&locked_zip, "sesame");
+        change(&locked_zip, &add, &cancel, &bytes).unwrap();
+        change(&locked_zip, &Change::Rename { from: "secret.txt".into(), to: "kept.txt".into() }, &cancel, &bytes).unwrap();
+        let mut zip = zip::ZipArchive::new(File::open(&locked_zip).unwrap()).unwrap();
+        for name in ["kept.txt", "more.txt"] {
+            let index = zip.index_for_name(name).unwrap();
+            assert!(zip.by_index_raw(index).unwrap().encrypted(), "{name}");
+        }
+        let mut text = String::new();
+        zip.by_name_decrypt("kept.txt", b"sesame").unwrap().read_to_string(&mut text).unwrap();
+        assert_eq!(text, "hidden");
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn archives_with_a_password() {
+        use std::io::Write as _;
+        use zip::unstable::write::FileOptionsExt as _;
+        let d = std::env::temp_dir().join(format!("blitz-locked-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        let (cancel, bytes) = (AtomicBool::new(false), AtomicU64::new(0));
+        let body = vec![5u8; 40_000];
+
+        // Two zips, one for each kind of protection the format has, and a 7z
+        // that hides its names as well.
+        let modern = d.join("modern.zip");
+        let old = d.join("old.zip");
+        for (path, aes) in [(&modern, true), (&old, false)] {
+            let mut zip = zip::ZipWriter::new(File::create(path).unwrap());
+            let plain = zip::write::SimpleFileOptions::default();
+            let secret = if aes { plain.with_aes_encryption(zip::AesMode::Aes256, "sesame") } else { plain.with_deprecated_encryption(b"sesame") };
+            zip.start_file("open.txt", plain).unwrap();
+            zip.write_all(b"anyone").unwrap();
+            zip.start_file("docs/secret.bin", secret).unwrap();
+            zip.write_all(&body).unwrap();
+            zip.finish().unwrap();
+        }
+        let seven = d.join("hidden.7z");
+        {
+            use sevenz_rust2::encoder_options::AesEncoderOptions;
+            use sevenz_rust2::{ArchiveEntry, ArchiveWriter, EncoderMethod, Password};
+            let mut writer = ArchiveWriter::create(&seven).unwrap();
+            writer.set_content_methods(vec![AesEncoderOptions::new(Password::new("sesame")).into(), EncoderMethod::LZMA2.into()]);
+            writer.set_encrypt_header(true);
+            writer.push_archive_entry(ArchiveEntry::new_file("docs/secret.bin"), Some(&body[..])).unwrap();
+            writer.finish().unwrap();
+        }
+
+        let why = |e: io::Error| wants_password(&e.to_string());
+        for archive in [&modern, &old, &seven] {
+            let name = archive.file_name().unwrap().to_string_lossy().into_owned();
+            let is_zip = name.ends_with(".zip");
+            // A zip shows its names to anyone; this 7z shows nothing without the password.
+            if is_zip {
+                assert_eq!(sorted_paths(&list(archive).unwrap()), ["docs", "docs/secret.bin", "open.txt"]);
+            } else {
+                assert_eq!(why(list(archive).unwrap_err()), Some(false), "{name}");
+            }
+
+            // No password: asked for one, and nothing is left behind.
+            let out = d.join(format!("out-{name}"));
+            assert_eq!(why(extract(archive, &out, &cancel, &bytes).unwrap_err()), Some(false), "{name}");
+            assert!(!out.exists(), "{name}: nothing stays of an unpacking that stopped at the password");
+            fs::create_dir_all(&out).unwrap();
+            assert_eq!(why(extract_items(archive, &["docs/secret.bin".to_string()], &out, &cancel, &bytes).unwrap_err()), Some(false), "{name}");
+            assert!(!out.join("secret.bin").exists(), "{name}");
+            if is_zip {
+                // A file that is not protected comes out all the same.
+                let made = extract_items(archive, &["open.txt".to_string()], &out, &cancel, &bytes).unwrap();
+                assert_eq!(fs::read_to_string(&made[0]).unwrap(), "anyone");
+            }
+
+            // The wrong one is told apart from none at all.
+            set_password(archive, "sesam");
+            assert_eq!(why(extract_items(archive, &["docs/secret.bin".to_string()], &out, &cancel, &bytes).unwrap_err()), Some(true), "{name}");
+            assert!(!out.join("secret.bin").exists(), "{name}");
+
+            // The right one opens it.
+            set_password(archive, "sesame");
+            assert_eq!(sorted_paths(&list(archive).unwrap()).last().copied(), Some(if is_zip { "open.txt" } else { "docs/secret.bin" }));
+            let made = extract_items(archive, &["docs/secret.bin".to_string()], &out, &cancel, &bytes).unwrap();
+            assert_eq!(fs::read(&made[0]).unwrap(), body, "{name}");
+            let whole = d.join(format!("whole-{name}"));
+            extract(archive, &whole, &cancel, &bytes).unwrap();
+            assert_eq!(fs::read(whole.join("docs/secret.bin")).unwrap(), body, "{name}");
+        }
+        assert_eq!(wants_password("Could not read the folder: access denied"), None);
+        fs::remove_dir_all(&d).unwrap();
+    }
+
+    #[test]
+    fn tar_gz_and_7z_round_trips() {
+        for ending in ["tar.gz", "7z"] {
+            let d = std::env::temp_dir().join(format!("blitz-pack-{ending}-{}", std::process::id()));
+            let _ = fs::remove_dir_all(&d);
+            fs::create_dir_all(d.join("in/sub/empty")).unwrap();
+            fs::write(d.join("in/a.txt"), "alpha").unwrap();
+            fs::write(d.join("in/sub/b.bin"), vec![9u8; 70_000]).unwrap();
+            fs::write(d.join("in/none"), "").unwrap();
+            fs::write(d.join("loose.txt"), "loose").unwrap();
+            let (cancel, bytes) = (AtomicBool::new(false), AtomicU64::new(0));
+
+            let packed = d.join(format!("out.{ending}"));
+            compress(&[d.join("in"), d.join("loose.txt")], &packed, &cancel, &bytes).unwrap();
+            assert_eq!(bytes.load(Ordering::Relaxed), 5 + 70_000 + 5, "{ending}");
+            // Never over an archive that is already there.
+            assert!(compress(&[d.join("loose.txt")], &packed, &cancel, &bytes).is_err());
+
+            let items = list(&packed).unwrap();
+            assert_well_formed(&items);
+            assert_eq!(sorted_paths(&items), ["in", "in/a.txt", "in/none", "in/sub", "in/sub/b.bin", "in/sub/empty", "loose.txt"], "{ending}");
+
+            let out = d.join("unpacked");
+            extract(&packed, &out, &cancel, &bytes).unwrap();
+            assert_eq!(fs::read_to_string(out.join("in/a.txt")).unwrap(), "alpha");
+            assert_eq!(fs::read(out.join("in/sub/b.bin")).unwrap(), vec![9u8; 70_000]);
+            assert_eq!(fs::read(out.join("in/none")).unwrap().len(), 0);
+            assert!(out.join("in/sub/empty").is_dir(), "{ending}");
+            assert_eq!(fs::read_to_string(out.join("loose.txt")).unwrap(), "loose");
+
+            // A cancelled pack is reported as done; the caller removes what was written.
+            let stopped = AtomicBool::new(true);
+            let half = d.join(format!("half.{ending}"));
+            assert!(compress(&[d.join("in")], &half, &stopped, &bytes).is_ok());
+            fs::remove_dir_all(&d).unwrap();
+        }
+        // A format that cannot be written leaves no file behind.
+        let d = std::env::temp_dir().join(format!("blitz-pack-none-{}", std::process::id()));
+        fs::create_dir_all(&d).unwrap();
+        let (cancel, bytes) = (AtomicBool::new(false), AtomicU64::new(0));
+        assert!(compress(&[d.clone()], &d.join("out.rar"), &cancel, &bytes).is_err());
+        assert!(!d.join("out.rar").exists());
+        fs::remove_dir_all(&d).unwrap();
     }
 
     #[test]

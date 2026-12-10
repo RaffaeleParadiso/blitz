@@ -80,6 +80,14 @@ impl DirSizes {
         None
     }
 
+    /// The size of `folder` if it has been worked out; asks for nothing.
+    pub fn known(&self, folder: &Path, modified: i64) -> Option<u64> {
+        match self.known.get(folder) {
+            Some((stamp, State::Done(size))) if *stamp == modified => Some(*size),
+            _ => None,
+        }
+    }
+
     /// Sizes that finished since the last call.
     pub fn poll(&mut self) -> Vec<(PathBuf, u64)> {
         let epoch = self.shared.epoch.load(Ordering::Relaxed);

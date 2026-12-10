@@ -324,11 +324,14 @@ pub fn sort_entries(entries: &mut [Entry], key: SortKey, asc: bool) {
         b.is_dir().cmp(&a.is_dir()).then_with(|| {
             let o = match key {
                 SortKey::Name => natural_cmp(a.fname(), b.fname()),
-                SortKey::Modified => a.modified.cmp(&b.modified).then_with(|| natural_cmp(a.fname(), b.fname())),
-                SortKey::Size => a.size.cmp(&b.size).then_with(|| natural_cmp(a.fname(), b.fname())),
-                SortKey::Type => cmp_ci(a.ext(), b.ext()).then_with(|| natural_cmp(a.fname(), b.fname())),
+                SortKey::Modified => a.modified.cmp(&b.modified),
+                SortKey::Size => a.size.cmp(&b.size),
+                SortKey::Type => cmp_ci(a.ext(), b.ext()),
             };
-            if asc { o } else { o.reverse() }
+            // Items that are equal in what the list is ordered by (folders
+            // whose size is not known, files of one type) stay in name order
+            // whichever way the column points.
+            (if asc { o } else { o.reverse() }).then_with(|| natural_cmp(a.fname(), b.fname()))
         })
     };
     if entries.len() > 4096 {
@@ -863,6 +866,22 @@ mod tests {
         assert_eq!(fmt_size(10 * 1024 * 1024), "10.0 MB");
         assert_eq!(fmt_count(1234567), "1,234,567");
         assert_eq!(fmt_count(12), "12");
+    }
+
+    #[test]
+    fn equal_items_stay_in_name_order() {
+        let folder = |name: &str| Entry::new(name.to_string(), 0, 0, F_DIR);
+        let file = |name: &str, size: u64| Entry::new(name.to_string(), size, 0, 0);
+        let mut all = vec![folder("b"), file("z.txt", 7), folder("a"), file("y.txt", 7), file("x.txt", 9), folder("c")];
+        let names = |all: &[Entry]| all.iter().map(|e| e.name.to_string()).collect::<Vec<_>>();
+        // Largest first: folders without a size and files of one size read A to Z.
+        sort_entries(&mut all, SortKey::Size, false);
+        assert_eq!(names(&all), ["a", "b", "c", "x.txt", "y.txt", "z.txt"]);
+        sort_entries(&mut all, SortKey::Size, true);
+        assert_eq!(names(&all), ["a", "b", "c", "y.txt", "z.txt", "x.txt"]);
+        // By name, the direction turns everything round.
+        sort_entries(&mut all, SortKey::Name, false);
+        assert_eq!(names(&all), ["c", "b", "a", "z.txt", "y.txt", "x.txt"]);
     }
 
     #[test]

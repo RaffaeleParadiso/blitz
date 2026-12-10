@@ -38,6 +38,9 @@ mod thumbs;
 mod view;
 #[cfg(unix)]
 mod xdnd;
+#[cfg(any(unix, test))]
+mod xdg;
+mod zipedit;
 
 use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;

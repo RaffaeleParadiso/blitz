@@ -186,6 +186,10 @@ pub struct Settings {
     pub confirm_recycle: bool,
     /// Minutes a permanent delete can still be undone; 0 erases at once.
     pub hold_minutes: u32,
+    /// Read every copied file back and compare it with its original.
+    pub verify_copies: bool,
+    /// Keep the index of the whole computer in a file between runs.
+    pub keep_index: bool,
     /// A second launch opens a tab in the window that is already running.
     pub single_instance: bool,
     /// Work out and show the total size of folders (reads every subfolder).
@@ -232,6 +236,8 @@ impl Default for Settings {
             show_hidden: false,
             confirm_recycle: false,
             hold_minutes: 10,
+            verify_copies: false,
+            keep_index: true,
             single_instance: true,
             folder_sizes: false,
             folder_size_rules: Vec::new(),
@@ -292,6 +298,16 @@ fn home_in(dir: &std::path::Path, profile: &str) -> Option<PathBuf> {
 /// The self-contained folder of `profile`, if Blitz runs from one.
 pub fn portable_home(profile: &str) -> Option<PathBuf> {
     home_in(&portable_dir()?, profile)
+}
+
+/// Where the index of the whole computer is kept between runs: with the
+/// settings when Blitz is carried around in a folder, else among the files
+/// the system treats as disposable (it is large, and can always be made again).
+pub fn index_file(profile: &str) -> Option<PathBuf> {
+    if let Some(home) = portable_home(profile) {
+        return Some(home.join("index.bin"));
+    }
+    Some(dirs::cache_dir()?.join(profile).join("index.bin"))
 }
 
 impl Settings {
@@ -372,6 +388,8 @@ impl Settings {
                         s.hold_minutes = v.min(24 * 60);
                     }
                 }
+                "verify_copies" => s.verify_copies = yes(value),
+                "keep_index" => s.keep_index = yes(value),
                 "single_window" => s.single_instance = yes(value),
                 "view" => {
                     s.view = match value {
@@ -466,11 +484,13 @@ impl Settings {
             DateStyle::DayFirst => "day_first".into(),
             DateStyle::MonthFirst => "month_first".into(),
         });
-        put("show each file type's own icon (Windows)", "system_icons", on(self.system_icons).into());
+        put("show each file type's own icon, as the system has it", "system_icons", on(self.system_icons).into());
         put("home, last (where you left off) or a folder path", "start_in", start);
         put("", "show_hidden", on(self.show_hidden).into());
         put("ask before sending items to the recycle bin", "confirm_recycle", on(self.confirm_recycle).into());
         put("how long Shift+Delete can still be undone; 0 erases immediately", "undo_permanent_delete_minutes", self.hold_minutes.to_string());
+        put("read every copied file back and compare it with the original (copies take about twice as long)", "verify_copies", on(self.verify_copies).into());
+        put("keep the list of file names for searching the whole computer between runs", "keep_index", on(self.keep_index).into());
         put("opening a folder again adds a tab to the running window", "single_window", on(self.single_instance).into());
         put("show the total size of folders (reads every subfolder; slower)", "folder_sizes", on(self.folder_sizes).into());
         out.push_str("\n# --- remembered automatically; edit if you like ---\n");
@@ -653,6 +673,8 @@ mod tests {
             show_hidden: true,
             confirm_recycle: true,
             hold_minutes: 3,
+            verify_copies: true,
+            keep_index: false,
             single_instance: false,
             folder_sizes: true,
             folder_size_rules: vec![(PathBuf::from("/data/big"), false), (PathBuf::from("/data/photos"), true)],

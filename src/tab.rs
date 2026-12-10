@@ -507,6 +507,36 @@ impl Tab {
         }
     }
 
+    /// Writes folder sizes that were worked out earlier into their rows
+    /// (`sized`: index of the entry, size). In a list ordered by size the rows
+    /// then move to where they belong; `known` is asked about the folders that
+    /// are not on screen, so that the order settles at once instead of screen
+    /// by screen. True if rows may have moved.
+    pub fn set_known_sizes(&mut self, sized: &[(usize, u64)], show_hidden: bool, known: &mut dyn FnMut(&Path, i64) -> Option<u64>) -> bool {
+        for &(index, size) in sized {
+            if let Some(e) = self.entries.get_mut(index) {
+                e.size = size;
+                e.flags |= fsx::F_SIZED;
+            }
+        }
+        if sized.is_empty() || self.sort != SortKey::Size {
+            return false;
+        }
+        for e in &mut self.entries {
+            if e.is_dir() && e.flags & (fsx::F_SIZED | fsx::F_DRIVE) == 0 {
+                if let Some(size) = known(&fsx::entry_path(&self.path, e), e.modified) {
+                    e.size = size;
+                    e.flags |= fsx::F_SIZED;
+                }
+            }
+        }
+        let focus_name = self.focus_name();
+        fsx::sort_entries(&mut self.entries, self.sort, self.asc);
+        self.rebuild_view(show_hidden);
+        self.restore_focus(focus_name);
+        true
+    }
+
     pub fn set_sort(&mut self, key: SortKey, show_hidden: bool) {
         if self.sort == key {
             self.asc = !self.asc;
@@ -751,5 +781,45 @@ impl Tab {
             self.restore_focus(Some(name));
             self.reveal_row = self.focus;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn known_folder_sizes_reorder_a_list_by_size() {
+        let dir = std::env::temp_dir().join(format!("blitz-tab-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cache = DirCache::default();
+        let mut tab = Tab::new(1, dir.clone(), (SortKey::Size, false), &mut cache, &Context::default());
+        tab.load = None;
+
+        // A fresh listing: folders have no size yet, so they stand in name order.
+        let folder = |name: &str| Entry::new(name.to_string(), 0, 0, fsx::F_DIR);
+        tab.entries = vec![folder("small"), folder("big"), folder("middle"), folder("unknown"), Entry::new("file.bin".to_string(), 50, 0, 0)];
+        fsx::sort_entries(&mut tab.entries, tab.sort, tab.asc);
+        tab.rebuild_view(true);
+        let names = |tab: &Tab| tab.view.iter().map(|&i| tab.entries[i as usize].name.to_string()).collect::<Vec<_>>();
+        assert_eq!(names(&tab), ["big", "middle", "small", "unknown", "file.bin"]);
+
+        // One size comes from the row on screen, the others are known for rows that are not.
+        let at = tab.entries.iter().position(|e| &*e.name == "small").unwrap();
+        let sizes = [("big", 900u64), ("middle", 500)];
+        let mut known = |path: &Path, _: i64| sizes.iter().find(|(name, _)| path.ends_with(name)).map(|(_, size)| *size);
+        assert!(tab.set_known_sizes(&[(at, 10)], true, &mut known));
+        assert_eq!(names(&tab), ["big", "middle", "small", "unknown", "file.bin"]);
+        let size_of = |tab: &Tab, name: &str| tab.entries.iter().find(|e| &*e.name == name).unwrap().size;
+        assert_eq!((size_of(&tab, "big"), size_of(&tab, "middle"), size_of(&tab, "small")), (900, 500, 10));
+
+        // Smallest first: the folder without a size leads, the rest follow by size.
+        tab.set_sort(SortKey::Size, true);
+        assert_eq!(names(&tab), ["unknown", "small", "middle", "big", "file.bin"]);
+
+        // In a list ordered by name nothing moves, and nobody is asked about other rows.
+        tab.set_sort(SortKey::Name, true);
+        assert!(!tab.set_known_sizes(&[(0, 1)], true, &mut |_, _| panic!("not asked")));
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -470,8 +470,11 @@ mod system {
         bytes.filter(|b| !b.is_empty())
     }
 
-    pub fn icon(_path: &Path, _px: u32) -> Option<ColorImage> {
-        None
+    /// The icon the desktop's icon theme has for this kind of file.
+    pub fn icon(path: &Path, px: u32) -> Option<ColorImage> {
+        let name = path.file_name()?.to_string_lossy();
+        let file = crate::platform::desktop().icon_file(&name, px)?;
+        crate::xdg::draw_icon(&file, px)
     }
 
     /// Renders one page of a PDF with `pdftoppm`, which does not say how many

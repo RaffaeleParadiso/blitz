@@ -26,7 +26,7 @@ use crate::tab::{DirCache, Tab};
 use crate::{fonts, view};
 
 /// Said when something would change an archive, which is only ever read here.
-const READ_ONLY_ARCHIVE: &str = "Archives are read-only here: copy or extract the items, then change them";
+const READ_ONLY_ARCHIVE: &str = "Only zip archives can be changed here: copy or extract the items first";
 
 /// Colours for one theme. Everything the custom-painted UI uses comes from here.
 #[derive(Clone, Copy)]
@@ -173,15 +173,20 @@ pub enum Action {
     ResetShortcuts,
     AddNetwork,
     ConfirmNetwork,
+    /// The password typed for an archive: remember it and try again.
+    ConfirmPassword,
     RemoveNetwork(PathBuf),
     TogglePreview,
     ApplyBulkRename,
     /// Unpack the selected archives here.
     Extract,
     /// Pack the selection into a zip file here.
-    Compress,
+    /// Pack the selection into a new archive of this format.
+    Compress(crate::archive::Format),
     /// Let the user pick the program to open a file with.
     OpenWith(PathBuf),
+    /// Open a file with entry N of `platform::file_openers` (Linux).
+    OpenFileWith(PathBuf, usize),
     /// Open a folder with entry N of `platform::folder_openers`.
     OpenFolderWith(PathBuf, usize),
     /// The answer to "these names already exist"; `None` cancels the operation.
@@ -209,6 +214,8 @@ pub struct Job {
     pub speed: f64,
     sample: (Instant, u64),
     record: Record,
+    /// For unpacking: the operation itself, to run again if the archive asks for a password.
+    retry: Option<OpKind>,
 }
 
 impl Job {
@@ -262,6 +269,18 @@ pub enum Dialog {
     AddNetwork { focus: bool },
     /// A copy or move met existing names and is waiting for a decision.
     Clash { job: u64, items: Vec<ops::ClashInfo>, choices: Vec<Option<Clash>>, moving: bool },
+    /// An archive wants a password (`wrong`: the one given did not open it).
+    Password { archive: PathBuf, wrong: bool, retry: Retry, focus: bool },
+}
+
+/// What to do again once the password for an archive has been typed.
+pub enum Retry {
+    /// Show the archive's contents (its list of names is protected too).
+    Refresh,
+    /// Run the unpacking again.
+    Op(OpKind),
+    /// Open this file from inside the archive.
+    Open(String),
 }
 
 pub struct Toast {
@@ -401,6 +420,8 @@ pub struct App {
     pub index: Index,
     /// When the last scan of the disks was started.
     index_started: Option<Instant>,
+    /// The file the index is kept in between runs; None in scripted runs.
+    index_store: Option<PathBuf>,
     index_was_building: bool,
     /// Set by the folder watcher when too much changed at once to follow one by one.
     index_stale: Arc<AtomicBool>,
@@ -413,6 +434,11 @@ pub struct App {
     transfers_dismissed: bool,
     /// Text typed in the "add network place" dialog.
     pub network_text: String,
+    /// What is typed in the password dialog. Emptied as soon as it has been used.
+    pub password_text: String,
+    /// The file last opened from inside an archive (archive, path inside), to
+    /// open it again once a password has been given.
+    opened_from_archive: Option<(PathBuf, String)>,
     pub drag: Option<DragState>,
     /// What was last handed to the OS as a drag, to recognise it coming back.
     last_drag_out: Option<(Vec<PathBuf>, Instant)>,
@@ -465,6 +491,11 @@ pub fn pin_field_id() -> Id {
     Id::new("blitz-pin-folder")
 }
 /// The search box of the preview pane.
+/// The password box of the dialog that asks for an archive's password.
+pub fn password_id() -> Id {
+    Id::new("blitz-archive-password")
+}
+/// The search box of the preview pane.
 pub fn preview_find_id() -> Id {
     Id::new("blitz-preview-find")
 }
@@ -479,7 +510,7 @@ pub fn rename_id() -> Id {
 /// The ids of every text field in the app. Keyboard focus is only ever left
 /// on one of these; anything else is driven by shortcuts.
 pub fn is_text_id(id: Id) -> bool {
-    id == address_id() || id == search_id() || id == rename_id() || id == start_folder_id() || id == network_id() || id == pin_field_id() || id == preview_find_id() || id == preview_page_id() || (0..3).any(|f| id == bulk_id(f))
+    id == address_id() || id == search_id() || id == rename_id() || id == start_folder_id() || id == network_id() || id == pin_field_id() || id == preview_find_id() || id == preview_page_id() || id == password_id() || (0..3).any(|f| id == bulk_id(f))
 }
 
 /// Applies the look-and-feel settings: theme, accent colour, interface size, date style.
@@ -525,6 +556,7 @@ impl App {
         let persist = opts.persist || !(selftest || opts.fresh);
         // The settings file; scripted runs get their own so they never touch the real one.
         let settings_path = Settings::file_path(opts.profile());
+        let index_store = if persist { crate::settings::index_file(opts.profile()) } else { None };
         let prefs = match &settings_path {
             Some(path) if persist => Settings::load(path)
                 // Before there was a settings file, a few options lived in the window-state file.
@@ -586,6 +618,7 @@ impl App {
             dir_sizes: DirSizes::new(),
             index,
             index_started: None,
+            index_store,
             index_was_building: false,
             index_stale,
             show_transfers: false,
@@ -593,6 +626,8 @@ impl App {
             capture_adds: false,
             transfers_dismissed: false,
             network_text: String::new(),
+            password_text: String::new(),
+            opened_from_archive: None,
             drag: None,
             last_drag_out: None,
             page_rows: 20,
@@ -642,6 +677,12 @@ impl App {
         let text = self.settings.to_text();
         if text == self.saved_settings {
             return;
+        }
+        if !self.settings.keep_index
+            && let Some(store) = &self.index_store
+        {
+            // Switched off: the saved list of names goes away as well.
+            let _ = std::fs::remove_file(store);
         }
         if let Some(path) = &self.settings_path {
             if self.settings.save(path).is_ok() {
@@ -771,6 +812,14 @@ impl App {
         self.toast = Some(Toast { text: text.into(), error: false, until: Instant::now() + Duration::from_secs(4) });
     }
 
+    /// Opens the dialog that asks for an archive's password, unless another dialog is up.
+    fn ask_password(&mut self, archive: PathBuf, wrong: bool, retry: Retry) {
+        if self.dialog.is_none() {
+            self.password_text.clear();
+            self.dialog = Some(Dialog::Password { archive, wrong, retry, focus: true });
+        }
+    }
+
     pub fn complain(&mut self, text: impl Into<String>) {
         self.toast = Some(Toast { text: text.into(), error: true, until: Instant::now() + Duration::from_secs(7) });
     }
@@ -801,12 +850,25 @@ impl App {
             ctx.send_viewport_cmd(ViewportCommand::Focus);
         }
         while let Ok(note) = self.notes_rx.try_recv() {
-            self.complain(note);
+            // A file that could not be opened from an archive for want of a password.
+            match (crate::archive::wants_password(&note), self.opened_from_archive.clone()) {
+                (Some(wrong), Some((archive, inner))) if self.dialog.is_none() => self.ask_password(archive, wrong, Retry::Open(inner)),
+                _ => self.complain(note),
+            }
         }
 
         let hidden = self.settings.show_hidden;
-        for tab in &mut self.tabs {
-            tab.poll(hidden);
+        let mut locked = None;
+        for (i, tab) in self.tabs.iter_mut().enumerate() {
+            if tab.poll(hidden) && i == self.active && !tab.loading {
+                // An archive that keeps even its list of names behind a password.
+                if let (Some((archive, _)), Some(wrong)) = (&tab.archive, tab.error.as_deref().and_then(crate::archive::wants_password)) {
+                    locked = Some((archive.clone(), wrong));
+                }
+            }
+        }
+        if let Some((archive, wrong)) = locked {
+            self.ask_password(archive, wrong, Retry::Refresh);
         }
         self.thumbs.poll();
 
@@ -928,9 +990,31 @@ impl App {
         }
     }
 
-    fn op_finished(&mut self, job: Job, done: ops::Finished, ctx: &Context) {
+    fn op_finished(&mut self, job: Job, mut done: ops::Finished, ctx: &Context) {
         let op = job.run;
         let n = op.progress.done_items.load(Ordering::Relaxed);
+        // Unpacking that stopped at a password: ask for it and run that part again,
+        // instead of listing it as a problem.
+        let mut ask = None;
+        if let Some(position) = done.errors.iter().position(|e| crate::archive::wants_password(e).is_some()) {
+            let wrong = crate::archive::wants_password(&done.errors[position]) == Some(true);
+            match job.retry {
+                Some(OpKind::Extract { archives, dest }) => {
+                    let failed = archives.into_iter().find(|a| done.errors[position].starts_with(&format!("{}: ", a.display())));
+                    ask = failed.map(|archive| (archive.clone(), wrong, Retry::Op(OpKind::Extract { archives: vec![archive], dest })));
+                }
+                Some(OpKind::ExtractItems { archive, inner, dest, bytes }) => {
+                    ask = Some((archive.clone(), wrong, Retry::Op(OpKind::ExtractItems { archive, inner, dest, bytes })));
+                }
+                Some(OpKind::ChangeZip { archive, change }) => {
+                    ask = Some((archive.clone(), wrong, Retry::Op(OpKind::ChangeZip { archive, change })));
+                }
+                _ => {}
+            }
+            if ask.is_some() {
+                done.errors.remove(position);
+            }
+        }
         let clean = done.errors.is_empty();
         let items = |n: u64| format!("{} item{}", fsx::fmt_count(n), if n == 1 { "" } else { "s" });
         let minutes = self.settings.hold_minutes;
@@ -950,6 +1034,7 @@ impl App {
                     "Extracting" if !done.created.is_empty() => Some(format!("Extracted to “{}”", done.created[0])),
                     "Unpacking" if !done.created.is_empty() => Some(format!("Extracted {}", items(done.created.len() as u64))),
                     "Compressing" if !done.created.is_empty() => Some(format!("Created “{}”", done.created[0])),
+                    "Updating the archive" if clean && !done.cancelled => Some("Archive updated".to_string()),
                     "Deleting" if done.erased > 0 => Some(format!("Deleted {} for good (this drive has no undo)", items(done.erased))),
                     "Deleting" if n > 0 => Some(format!("Deleted {}  ·  Ctrl+Z can still undo this for {minutes} min", items(n))),
                     _ => None,
@@ -985,6 +1070,8 @@ impl App {
 
         if !clean {
             self.dialog = Some(Dialog::Errors { title: format!("{} finished with problems", op.title), lines: done.errors });
+        } else if let Some((archive, wrong, retry)) = ask {
+            self.ask_password(archive, wrong, retry);
         } else if done.cancelled {
             self.say(format!("{} cancelled", op.title));
         } else if let Some(message) = message {
@@ -1196,7 +1283,8 @@ impl App {
         let stale = self.index_started.is_none_or(|at| at.elapsed() > STALE) || self.index_stale.swap(false, Ordering::Relaxed);
         if (force || stale) && !matches!(self.index.status(), index::Status::Building { .. }) {
             let wake = ctx.clone();
-            self.index.build(platform::index_roots(), move || wake.request_repaint());
+            let store = self.index_store.clone().filter(|_| self.settings.keep_index);
+            self.index.build_kept(platform::index_roots(), store, move || wake.request_repaint());
             self.index_started = Some(Instant::now());
         }
     }
@@ -1306,17 +1394,24 @@ impl App {
 
     fn apply(&mut self, action: Action, ctx: &Context) {
         let hidden = self.settings.show_hidden;
-        // Inside an archive nothing can be changed, and its items are not real files.
-        if self.tab().archive.is_some() {
+        // Inside an archive the items are not real files. A zip can be changed
+        // in a few ways (see `change_archive`), any other archive in none.
+        if let Some((archive, _)) = &self.tab().archive {
             let changes = matches!(
                 action,
-                Action::Cut | Action::Paste | Action::Delete { .. } | Action::Rename | Action::NewFolder | Action::NewFile | Action::Compress | Action::ToOtherPane { moving: true }
+                Action::Cut | Action::Paste | Action::Delete { .. } | Action::Rename | Action::NewFolder | Action::NewFile | Action::Compress(_) | Action::ToOtherPane { moving: true }
             );
-            if changes {
-                self.say(READ_ONLY_ARCHIVE);
+            let zip = archive.file_name().is_some_and(|n| crate::archive::can_change(&n.to_string_lossy()));
+            let possible = zip && matches!(action, Action::Paste | Action::Delete { .. } | Action::Rename | Action::NewFolder);
+            if changes && !possible {
+                self.say(match action {
+                    _ if !zip => READ_ONLY_ARCHIVE,
+                    Action::Cut | Action::ToOtherPane { .. } => "Items are copied out of an archive, not moved: copy them, then delete them here",
+                    _ => "Not available inside an archive",
+                });
                 return;
             }
-            if matches!(action, Action::Properties | Action::Terminal(_) | Action::OpenWith(_) | Action::OpenFolderWith(..)) {
+            if matches!(action, Action::Properties | Action::Terminal(_) | Action::OpenWith(_) | Action::OpenFileWith(..) | Action::OpenFolderWith(..)) {
                 self.say("Not available inside an archive: extract the items first");
                 return;
             }
@@ -1416,7 +1511,10 @@ impl App {
                 if paths.is_empty() || self.tab().path.as_os_str().is_empty() {
                     return;
                 }
-                if permanent || self.settings.confirm_recycle {
+                if self.tab().archive.is_some() {
+                    // Out of an archive there is no recycle bin to go to: always ask.
+                    self.dialog = Some(Dialog::ConfirmDelete { paths, permanent: true });
+                } else if permanent || self.settings.confirm_recycle {
                     self.dialog = Some(Dialog::ConfirmDelete { paths, permanent });
                 } else {
                     self.run_op(OpKind::Trash { paths }, ctx);
@@ -1424,11 +1522,18 @@ impl App {
             }
             Action::ConfirmedDelete { paths, permanent } => {
                 self.dialog = None;
+                if let Some((archive, folder)) = self.tab().archive.clone() {
+                    let gone = paths.iter().filter_map(|p| Some(crate::arcview::join(&folder, &p.file_name()?.to_string_lossy()))).collect();
+                    self.run_op(OpKind::ChangeZip { archive, change: crate::archive::Change::Remove(gone) }, ctx);
+                    return;
+                }
                 self.run_op(if permanent { OpKind::Delete { paths } } else { OpKind::Trash { paths } }, ctx);
             }
             Action::Rename => {
                 let tab = self.tab();
-                if tab.sel_count > 1 && !tab.path.as_os_str().is_empty() {
+                if tab.sel_count > 1 && tab.archive.is_some() {
+                    self.say("Inside an archive items are renamed one at a time");
+                } else if tab.sel_count > 1 && !tab.path.as_os_str().is_empty() {
                     let paths = tab.selected_paths();
                     let names = paths.iter().map(|p| platform::display_name(p)).collect();
                     self.dialog = Some(Dialog::BulkRename { paths, names, pattern: "{name}".to_string(), find: String::new(), replace: String::new(), focus: true });
@@ -1515,6 +1620,7 @@ impl App {
                     _ => {}
                 }
                 self.dialog = None;
+                self.password_text.clear();
             }
             Action::CancelOp(i) => {
                 if let Some(op) = self.ops.get(i) {
@@ -1579,6 +1685,28 @@ impl App {
                         self.tabs[self.active].navigate(place, &mut self.cache, ctx, hidden);
                     }
                     Err(why) => self.complain(why),
+                }
+            }
+            Action::ConfirmPassword => {
+                let Some(Dialog::Password { archive, retry, .. }) = self.dialog.take() else { return };
+                let password = std::mem::take(&mut self.password_text);
+                if password.is_empty() {
+                    return;
+                }
+                crate::archive::set_password(&archive, &password);
+                match retry {
+                    Retry::Refresh => {
+                        for tab in &mut self.tabs {
+                            if tab.archive.as_ref().is_some_and(|(file, _)| *file == archive) {
+                                tab.refresh(ctx);
+                            }
+                        }
+                    }
+                    Retry::Op(kind) => self.run_op(kind, ctx),
+                    Retry::Open(inner) => {
+                        self.opened_from_archive = Some((archive.clone(), inner.clone()));
+                        crate::arcview::open_item(archive, inner, self.notes_tx.clone());
+                    }
                 }
             }
             Action::RemoveNetwork(place) => {
@@ -1676,7 +1804,7 @@ impl App {
                     self.run_op(OpKind::Extract { archives, dest }, ctx);
                 }
             }
-            Action::Compress => {
+            Action::Compress(format) => {
                 let tab = self.tab();
                 let sources = tab.selected_paths();
                 if sources.is_empty() || tab.path.as_os_str().is_empty() || tab.search.is_some() {
@@ -1685,8 +1813,14 @@ impl App {
                 // One item: named after it. Several: named after the folder they are in.
                 let stem = if sources.len() == 1 { sources[0].file_stem() } else { tab.path.file_name() };
                 let stem = stem.map(|s| s.to_string_lossy().into_owned()).filter(|s| !s.is_empty()).unwrap_or_else(|| "Archive".to_string());
-                let target = ops::unique_name(&tab.path, &format!("{stem}.zip"), false);
+                let ending = crate::archive::PACK_FORMATS.iter().find(|(f, _)| *f == format).map_or(".zip", |(_, ending)| ending);
+                let target = ops::unique_name(&tab.path, &format!("{stem}{ending}"), false);
                 self.run_op(OpKind::Compress { sources, target }, ctx);
+            }
+            Action::OpenFileWith(path, opener) => {
+                if let Err(e) = platform::open_file_with(&path, opener) {
+                    self.complain(e);
+                }
             }
             Action::OpenWith(path) => {
                 if let Err(e) = platform::open_with(&path) {
@@ -1758,7 +1892,9 @@ impl App {
         } else if let Some((archive, folder)) = self.tab().archive.clone() {
             // A file inside an archive: unpacked to a temporary place and opened from there.
             self.say(format!("Opening {name} from the archive…"));
-            crate::arcview::open_item(archive, crate::arcview::join(&folder, &name), self.notes_tx.clone());
+            let inner = crate::arcview::join(&folder, &name);
+            self.opened_from_archive = Some((archive.clone(), inner.clone()));
+            crate::arcview::open_item(archive, inner, self.notes_tx.clone());
         } else if crate::arcview::can_browse(&name) {
             // An archive opens like a folder.
             self.tabs[self.active].navigate(path, &mut self.cache, ctx, hidden);
@@ -1852,6 +1988,7 @@ impl App {
             OpKind::Delete { .. } => "permanent delete",
             OpKind::Extract { .. } | OpKind::ExtractItems { .. } => "extraction",
             OpKind::Compress { .. } => "new archive",
+            OpKind::ChangeZip { .. } => "archive change",
             OpKind::Replay { .. } => "change",
         };
         self.start_job(kind, Record::New(what), ctx);
@@ -1862,13 +1999,17 @@ impl App {
         self.next_job_id += 1;
         // With holding switched off in the settings, deletes and replaces are immediate.
         let holding = self.holding.clone().filter(|_| self.settings.hold_minutes > 0);
-        let run = ops::start(kind, holding, ctx.clone());
+        let retry = matches!(kind, OpKind::Extract { .. } | OpKind::ExtractItems { .. } | OpKind::ChangeZip { .. }).then(|| kind.clone());
+        if let OpKind::ChangeZip { archive, .. } = &kind {
+            crate::arcview::forget(archive);
+        }
+        let run = ops::start(kind, holding, self.settings.verify_copies, ctx.clone());
         let detail = match &run.affects {
             Some(folder) => format!("in {}", platform::display_name(folder)),
             None => String::new(),
         };
         let now = Instant::now();
-        self.ops.push(Job { id, run, record, detail, started: now, speed: 0.0, sample: (now, 0) });
+        self.ops.push(Job { id, run, record, detail, started: now, speed: 0.0, sample: (now, 0), retry });
     }
 
     fn clipboard(&mut self) -> Option<&mut arboard::Clipboard> {
@@ -1931,17 +2072,25 @@ impl App {
 
     /// Copies or moves `sources` into the folder `dest`. This is where items
     /// that live inside an archive are recognised: they are unpacked into
-    /// `dest` instead, and nothing can be put *into* an archive.
+    /// `dest` instead, and items dropped into a zip are added to it.
     fn transfer(&mut self, sources: Vec<PathBuf>, dest: PathBuf, moving: bool, ctx: &Context) {
         if sources.is_empty() {
             return;
         }
-        if crate::arcview::locate(&dest).is_some() {
-            self.say(READ_ONLY_ARCHIVE);
+        // Everything picked in one go comes from one folder, so the first item tells.
+        let from_archive = sources[0].parent().and_then(crate::arcview::locate);
+        if let Some((archive, folder)) = crate::arcview::locate(&dest) {
+            // Into an archive: possible for a zip, and always a copy.
+            if !archive.file_name().is_some_and(|n| crate::archive::can_change(&n.to_string_lossy())) {
+                self.say(READ_ONLY_ARCHIVE);
+            } else if from_archive.is_some() {
+                self.say("Extract the items first: they cannot go from one archive straight into another");
+            } else {
+                self.run_op(OpKind::ChangeZip { archive, change: crate::archive::Change::Add { sources, folder } }, ctx);
+            }
             return;
         }
-        // Everything picked in one go comes from one folder, so the first item tells.
-        if let Some((archive, folder)) = sources[0].parent().and_then(crate::arcview::locate) {
+        if let Some((archive, folder)) = from_archive {
             let here = sources[0].parent();
             let names: Vec<String> = sources.iter().filter(|s| s.parent() == here).filter_map(|s| Some(s.file_name()?.to_string_lossy().into_owned())).collect();
             // Sizes for the progress bar, when the listing is still on screen.
@@ -1966,6 +2115,17 @@ impl App {
         let old_path = self.tab().path.join(&rename.original);
         let old_name = old_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if new_name.is_empty() || new_name == old_name {
+            return;
+        }
+        if let Some((archive, folder)) = self.tab().archive.clone() {
+            if new_name.contains(['/', '\\']) || new_name == "." || new_name == ".." {
+                self.complain("That name contains characters that are not allowed.");
+            } else if self.tab().entries.iter().any(|e| *e.name == *new_name) {
+                self.complain(format!("“{new_name}” already exists here."));
+            } else {
+                let (from, to) = (crate::arcview::join(&folder, &old_name), crate::arcview::join(&folder, new_name));
+                self.run_op(OpKind::ChangeZip { archive, change: crate::archive::Change::Rename { from, to } }, ctx);
+            }
             return;
         }
         let illegal: &[char] = if cfg!(windows) { &['\\', '/', ':', '*', '?', '"', '<', '>', '|'] } else { &['/'] };
@@ -1997,6 +2157,16 @@ impl App {
         let tab = self.tab();
         if tab.path.as_os_str().is_empty() || tab.search.is_some() {
             self.complain("Open a folder first.");
+            return;
+        }
+        if let Some((archive, inner)) = tab.archive.clone() {
+            let mut name = "New folder".to_string();
+            let mut n = 2;
+            while tab.entries.iter().any(|e| *e.name == *name) {
+                name = format!("New folder ({n})");
+                n += 1;
+            }
+            self.run_op(OpKind::ChangeZip { archive, change: crate::archive::Change::NewFolder(crate::arcview::join(&inner, &name)) }, ctx);
             return;
         }
         let target = ops::unique_name(&tab.path, if folder { "New folder" } else { "New file.txt" }, false);
@@ -2176,7 +2346,9 @@ impl App {
             Hook::Hidden => self.apply(Action::ToggleHidden, ctx),
             Hook::Do(name) => {
                 let action = match name.as_str() {
-                    "compress" => Some(Action::Compress),
+                    "compress" => Some(Action::Compress(crate::archive::Format::Zip)),
+                    "compress-tgz" => Some(Action::Compress(crate::archive::Format::TarGz)),
+                    "compress-7z" => Some(Action::Compress(crate::archive::Format::SevenZ)),
                     "extract" => Some(Action::Extract),
                     "pin" => self.tab().single_selected().map(|vi| Action::TogglePin(self.tab().entry_path(vi))),
                     "preview" => Some(Action::TogglePreview),

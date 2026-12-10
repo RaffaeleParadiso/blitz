@@ -3,6 +3,7 @@ name = "blitz"
 version = "0.1.0"
 edition = "2024"
 description = "A very fast file explorer for Windows and Linux/WSL2"
+license = "MIT"
 
 [dependencies]
 eframe = { version = "0.33.3", default-features = false, features = ["glow", "default_fonts", "wayland", "x11", "persistence"] }
@@ -16,17 +17,14 @@ open = { version = "5.4.5", features = ["shellexecute-on-windows"] }
 png = "0.18"
 rayon = "1.12.0"
 trash = "5.4.0"
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto"] }
 tar = "0.4.46"
 flate2 = "1.1.11"
-# Reading .7z archives, in pure Rust (no C compiler needed). LZMA and LZMA2
-# are built in; bzip2 and ppmd are the other two methods 7-Zip itself offers.
-sevenz-rust2 = { version = "0.20", default-features = false, features = ["bzip2", "ppmd"] }
+# Reading and writing .7z archives, in pure Rust (no C compiler needed). LZMA
+# and LZMA2 are built in; bzip2 and ppmd are the other two methods 7-Zip itself
+# offers, and aes256 opens archives that ask for a password.
+sevenz-rust2 = { version = "0.20", default-features = false, features = ["bzip2", "ppmd", "compress", "aes256"] }
 pdf-extract = "0.12.1"
-
-[dev-dependencies]
-# The tests build a small .7z to unpack; the app itself only reads them.
-sevenz-rust2 = { version = "0.20", default-features = false, features = ["compress"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
@@ -40,6 +38,8 @@ winresource = "0.1"
 [target.'cfg(unix)'.dependencies]
 # The X11 protocol, for starting file drags to other applications.
 x11rb = "0.13"
+# Draws the icons of the desktop's icon theme, most of which are SVG drawings.
+resvg = { version = "0.51", default-features = false }
 
 # Debug builds: keep our own code quick to compile, but optimise dependencies
 # so the UI is still smooth while developing.
