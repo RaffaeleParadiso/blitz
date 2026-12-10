@@ -246,7 +246,7 @@ fn tab_bar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
         } else if resp.clicked() {
             actions.push(Action::SwitchTab(i));
         }
-        resp.on_hover_text(tab.path.to_string_lossy());
+        resp.on_hover_text(platform::path_text(&tab.path));
         x += tab_w;
     }
 
@@ -359,6 +359,10 @@ fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
         out.push((platform::ROOT_LABEL.to_string(), PathBuf::new()));
     }
     let mut chain: Vec<&Path> = path.ancestors().filter(|a| !a.as_os_str().is_empty()).collect();
+    if crate::remote::is_remote(path) {
+        // "sftp:" by itself is not a place; the trail starts at the server.
+        chain.pop();
+    }
     chain.reverse();
     for a in chain {
         out.push((platform::display_name(a), a.to_path_buf()));
@@ -543,7 +547,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
     // What Blitz finds by itself, minus the entries taken out of the sidebar.
     let kept = |found: &[Place]| -> Vec<Place> { found.iter().filter(|p| !settings.removed_from_sidebar(&p.path)).cloned().collect() };
     // Saved network places, then shares the system has mounted.
-    let mut network: Vec<Place> = saved_network.iter().map(|p| Place { label: platform::display_name(p), path: p.clone(), icon: PlaceIcon::Network }).collect();
+    let mut network: Vec<Place> = saved_network.iter().map(|p| Place { label: platform::place_label(p), path: p.clone(), icon: PlaceIcon::Network }).collect();
     network.extend(kept(&app.side.mounted).into_iter().filter(|m| !saved_network.contains(&m.path)));
     let folder = |p: &PathBuf| Place { label: platform::display_name(p), path: p.clone(), icon: PlaceIcon::Folder };
     // A pinned folder that is also a known place keeps that place's name and icon.
@@ -648,7 +652,7 @@ fn sidebar(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>) {
                     side_item(ui, "Sidebar settings…", actions, Action::OpenSettings);
                 });
                 if real {
-                    resp.on_hover_text(place.path.to_string_lossy());
+                    resp.on_hover_text(platform::path_text(&place.path));
                 }
             }
         }
@@ -978,14 +982,17 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>, t
     let ctx = ui.ctx().clone();
     ui.spacing_mut().item_spacing = Vec2::ZERO;
     let typing = text_focused(&ctx) || !is_active;
-    let show_sizes = app.settings.sizes_shown_in(&app.tabs[ti].path);
+    // Measuring a folder on a server would mean listing everything below it over the network.
+    let show_sizes = !app.tabs[ti].remote && app.settings.sizes_shown_in(&app.tabs[ti].path);
     let mut menu = menu_info(app);
     menu.folder_sizes = show_sizes;
     let icons_mode = menu.view == ViewMode::Icons;
     let icon = app.settings.icon_size;
     let row_h = app.settings.density.row_height();
     // Real file-type icons come from the system; elsewhere the drawn ones are used.
-    let system_icons = app.settings.system_icons;
+    // Windows would take the address of a file on a server for a web link and
+    // hand out the browser's icon, so there those files get the drawn icons.
+    let system_icons = app.settings.system_icons && !(cfg!(windows) && app.tabs[ti].remote);
     let whole = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
     let (header_rect, _) = ui.allocate_exact_size(vec2(ui.available_width(), HEADER_H), Sense::hover());
@@ -1216,7 +1223,7 @@ fn file_list(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>, t
                 let art = Rect::from_min_size(pos2((cell.center().x - icon / 2.0).round(), cell.top() + 6.0), vec2(icon, icon));
                 let mut pictured = false;
                 // Never touch the contents of a cloud file that is not downloaded: that would fetch it.
-                if thumbs::wanted(kind, e.ext()) && e.flags & fsx::F_ONLINE == 0 && tab.archive.is_none() {
+                if thumbs::wanted(kind, e.ext()) && e.flags & fsx::F_ONLINE == 0 && tab.archive.is_none() && !tab.remote {
                     let path = fsx::entry_path(&tab.path, e);
                     if let Some(texture) = thumbs.get(&path, e.modified, e.size, &ctx) {
                         let size = texture.size_vec2();
@@ -1429,6 +1436,39 @@ fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Actio
     let in_folder = !tab.path.as_os_str().is_empty();
     let searching = tab.search.is_some();
 
+    // On a server: what works over the connection, and nothing that needs the files here.
+    if tab.remote {
+        if tab.sel_count > 0 {
+            let single = tab.single_selected();
+            item(ui, "Open", "Enter", single.is_some(), Action::OpenSelection);
+            if let Some(vi) = single.filter(|&vi| tab.entry(vi).is_dir()) {
+                item(ui, "Open in new tab", "Middle-click", true, Action::NewTabAt(tab.entry_path(vi)));
+                let folder = tab.entry_path(vi);
+                let label = if info.pinned.contains(&folder) { "Unpin from sidebar" } else { "Pin to sidebar" };
+                item(ui, label, "", true, Action::TogglePin(folder));
+            }
+            ui.separator();
+            item(ui, "Cut", "Ctrl+X", true, Action::Cut);
+            item(ui, "Copy", "Ctrl+C", true, Action::Copy);
+            item(ui, "Copy address", "Ctrl+Shift+C", true, Action::CopyPath);
+            if info.two_panes {
+                item(ui, "Copy to other pane", "F6", true, Action::ToOtherPane { moving: false });
+            }
+            ui.separator();
+            item(ui, "Rename", "F2", single.is_some(), Action::Rename);
+            item(ui, "Delete from the server", "Del", true, Action::Delete { permanent: true });
+        } else {
+            item(ui, "Paste", "Ctrl+V", info.can_paste, Action::Paste);
+            item(ui, "New folder", "Ctrl+Shift+N", true, Action::NewFolder);
+            item(ui, "Select all", "Ctrl+A", !tab.view.is_empty(), Action::SelectAll);
+            ui.separator();
+            item(ui, "Copy address", "", true, Action::CopyPath);
+            item(ui, "Refresh", "F5", true, Action::Refresh);
+            item(ui, "Settings…", "Ctrl+,", true, Action::OpenSettings);
+        }
+        return;
+    }
+
     // Inside an archive: look, copy out, extract; and a zip can be changed.
     if let Some((archive, _)) = &tab.archive {
         let writable = archive.file_name().is_some_and(|n| crate::archive::can_change(&n.to_string_lossy()));
@@ -1595,7 +1635,11 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
                 } else {
                     format!("{} items", fsx::fmt_count(paths.len() as u64))
                 };
-                if in_archive {
+                if paths.first().is_some_and(|p| crate::remote::is_remote(p)) {
+                    ui.heading("Delete from the server?");
+                    ui.label(format!("{what} will be deleted on the server, with everything inside."));
+                    ui.colored_label(pal.dim, "A server has no recycle bin: this cannot be undone.");
+                } else if in_archive {
                     ui.heading("Delete from the archive?");
                     ui.label(format!("{what} will be removed from the archive."));
                     ui.colored_label(pal.dim, "This cannot be undone.");
@@ -1721,7 +1765,7 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
             }
             Dialog::AddNetwork { focus } => {
                 ui.heading("Add a network place");
-                let hint = if cfg!(windows) { r"\\server\share" } else { "smb://server/share" };
+                let hint = if cfg!(windows) { r"\\server\share  or  sftp://user@server/folder" } else { "smb://server/share  or  sftp://user@server/folder" };
                 let field = ui.add(TextEdit::singleline(&mut app.network_text).id(network_id()).desired_width(380.0).hint_text(hint));
                 if std::mem::take(focus) {
                     field.request_focus();
@@ -1731,9 +1775,10 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
                     if cfg!(windows) {
                         "A shared folder on another computer, such as \\\\server\\share or smb://server/share. It is added to the sidebar under Network."
                     } else {
-                        "A shared folder such as smb://server/share or sftp://host/folder (mounted through your desktop), or the path of a share that is already mounted."
+                        "A shared folder such as smb://server/share (mounted through your desktop), or the path of a share that is already mounted."
                     },
                 );
+                ui.colored_label(pal.dim, "sftp://user@server/folder opens a folder on a computer you can reach with ssh, using your ssh keys and settings.");
                 button_row(ui, |ui| {
                     let add = Button::new(egui::RichText::new("Add").color(Color32::WHITE)).fill(pal.accent);
                     if ui.add(add).clicked() || enter {
@@ -1743,6 +1788,41 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
                         actions.push(Action::CloseDialog);
                     }
                 });
+            }
+            Dialog::Ask { question, focus } => {
+                let said = question.prompt.trim();
+                if question.yes_no() {
+                    ui.heading("Trust this server?");
+                    ui.label("ssh has not seen this server before, or cannot tell that it is the same one:");
+                    ui.add(egui::Label::new(egui::RichText::new(said).monospace().size(12.0)).wrap());
+                    ui.colored_label(pal.dim, "The fingerprint is how the server proves who it is. Go on only if it is the one you expect; ssh then remembers it.");
+                    button_row(ui, |ui| {
+                        // Deliberately not on Enter: trusting a server takes a click.
+                        if ui.button("Trust and connect").clicked() {
+                            actions.push(Action::AnswerSsh);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            actions.push(Action::CloseDialog);
+                        }
+                    });
+                } else {
+                    ui.heading("ssh asks");
+                    ui.add(egui::Label::new(said).wrap());
+                    let field = ui.add(TextEdit::singleline(&mut app.password_text).id(password_id()).password(true).desired_width(380.0));
+                    if std::mem::take(focus) {
+                        field.request_focus();
+                    }
+                    ui.colored_label(pal.dim, "The answer goes to ssh and is kept nowhere by Blitz.");
+                    button_row(ui, |ui| {
+                        let ok = Button::new(egui::RichText::new("Connect").color(Color32::WHITE)).fill(pal.accent);
+                        if ui.add(ok).clicked() || enter {
+                            actions.push(Action::AnswerSsh);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            actions.push(Action::CloseDialog);
+                        }
+                    });
+                }
             }
             Dialog::Password { archive, wrong, focus, .. } => {
                 ui.heading("Password needed");
@@ -2432,7 +2512,7 @@ fn pane(app: &mut App, ui: &mut Ui, pal: &Pal, actions: &mut Vec<Action>, ti: us
         let used = text_in(&p, title_r, &tab.title(), FontId::proportional(12.5), if is_active { pal.text } else { pal.dim }, false);
         let path_r = Rect::from_min_max(pos2(title_r.left() + used + 10.0, strip.top()), title_r.max);
         if path_r.width() > 60.0 {
-            text_in(&p, path_r, &tab.path.to_string_lossy(), FontId::proportional(11.5), pal.faint.lerp_to_gamma(pal.dim, 0.4), false);
+            text_in(&p, path_r, &platform::path_text(&tab.path), FontId::proportional(11.5), pal.faint.lerp_to_gamma(pal.dim, 0.4), false);
         }
         if is_active {
             p.hline(strip.x_range(), strip.bottom() - 1.0, Stroke::new(2.0, pal.accent));

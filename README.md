@@ -33,6 +33,7 @@ Main capabilities:
 - Search by name, by content, with filters, and across every fixed disk.
 - A preview pane for pictures, text and PDF documents, with page navigation and search inside the file.
 - Archives (zip, tar, 7z, rar) that open like folders, with passwords where the archive asks for one; zip archives can be changed in place.
+- Folders on other computers over SFTP, signed in to by the system's own `ssh`.
 - Every setting in one plain-text file, and an optional self-contained mode that keeps everything in one folder.
 
 ## Platform support
@@ -60,9 +61,10 @@ Optional programs on Linux, used when present:
 | `pdftoppm` (poppler-utils) | PDF thumbnails and previews |
 | `ffmpeg` | Video and album-art thumbnails |
 | `unrar` or `7z` | Reading rar archives |
-| `gio` | Mounting network places |
+| `gio` | Mounting `smb://` network places |
+| `ssh` (openssh-client) | Folders on a server (`sftp://`) |
 
-On Windows, rar archives need WinRAR or 7-Zip; everything else is built in or provided by the system.
+On Windows, rar archives need WinRAR or 7-Zip, and `sftp://` folders need the OpenSSH Client, an optional feature of Windows that is usually installed already; everything else is built in or provided by the system.
 
 ### Build and run
 
@@ -94,7 +96,7 @@ blitz [FOLDER]
 
 | Option | Effect |
 | --- | --- |
-| `FOLDER` | Open this folder. Windows and WSL spellings are both accepted on either side (`C:\Users\me`, `/mnt/c/Users/me`). |
+| `FOLDER` | Open this folder. Windows and WSL spellings are both accepted on either side (`C:\Users\me`, `/mnt/c/Users/me`). A folder on a server is given as `sftp://user@server/folder`. |
 | `--dark`, `--light` | Force a theme instead of following the system. |
 | `--fresh` | Start with default settings and save nothing. |
 | `--at X,Y`, `--size W,H` | Window position and size, in points. |
@@ -169,7 +171,13 @@ Scanned documents hold pictures of pages rather than text and cannot be searched
 
 ### Network and cloud
 
-- "Add network place" accepts `\\server\share` or `smb://server/share`. On Linux the address is mounted through the desktop with `gio`, which also handles `sftp://` addresses.
+- "Add network place" accepts `\\server\share` or `smb://server/share`. On Linux an `smb://` address is mounted through the desktop with `gio`.
+- **Folders on a server over SFTP.** Type `sftp://user@server/folder` in the address bar or in "Add network place" to open a folder on any computer that can be reached with `ssh`; without a folder, the home folder opens. Such a folder is browsed like a local one. Files and folders are copied to and from it by paste, drag and drop or the other pane, and can be renamed, deleted, moved within the server and created there. Opening a file fetches it to a temporary folder first.
+  - **Signing in is left to `ssh`.** Blitz starts the system's `ssh` program and speaks the SFTP file protocol through it, so the keys, the agent, `~/.ssh/config` (aliases, ports, jump hosts) and the list of known servers are the ones a terminal uses. When `ssh` needs a password, the passphrase of a key or a decision about a server it has not seen before, the question appears in a dialog in `ssh`'s own words, and the answer goes to `ssh` only. Blitz stores no passwords and no keys. A server whose identity has changed is refused, as in a terminal.
+  - **Nothing is overwritten.** A name that is taken gets a number, as in `report (2).pdf`, and a copy that is cancelled or fails removes the unfinished file. Dates are kept in both directions, and access bits where both sides have them.
+  - **Nothing on a server can be undone**, so deleting always asks first. A link is deleted as a link; what it points to is never followed. Links inside a copied folder are left out and reported.
+  - Programs and scripts are not run straight from a server: copy them to this computer first.
+  - The `ssh` program found on the `PATH` is used; the environment variable `BLITZ_SSH` names another one.
 - Folders of OneDrive, Dropbox, Google Drive, iCloud Drive, Nextcloud, pCloud and MEGA are listed under Cloud when present. On Windows, online-only files carry a cloud badge and are never downloaded just to draw a thumbnail or a preview.
 
 ### System integration
@@ -304,7 +312,7 @@ File types, icons and programs come from the freedesktop.org files every desktop
 
 ### Windows
 
-There is no built-in SFTP client. Blitz does not change which program opens folders; `packaging/windows/install.ps1` offers that as an opt-in switch.
+Blitz does not change which program opens folders; `packaging/windows/install.ps1` offers that as an opt-in switch.
 
 ## Project layout
 
@@ -318,6 +326,7 @@ There is no built-in SFTP client. Blitz does not change which program opens fold
 | `src/index.rs`, `src/dirsize.rs` | Whole-computer index and folder sizes |
 | `src/preview.rs`, `src/thumbs.rs` | Preview pane content and thumbnails |
 | `src/archive.rs`, `src/arcview.rs`, `src/zipedit.rs` | Reading, writing and changing archives, and browsing inside them |
+| `src/remote.rs` | Folders on a server: the SFTP protocol over the system's `ssh`, and the copy and delete work there |
 | `src/settings.rs`, `src/keys.rs` | Settings file and keyboard shortcuts |
 | `src/platform.rs`, `src/xdg.rs`, `src/xdnd.rs`, `src/instance.rs` | System integration, the Linux desktop's file types, icons and programs, X11 drag and drop, single-window behaviour |
 | `src/icons.rs`, `src/fonts.rs` | Vector icons and fonts |
@@ -330,7 +339,7 @@ There is no built-in SFTP client. Blitz does not change which program opens fold
 cargo test --release
 ```
 
-The tests cover sorting, matching, search filters, path handling, the settings file, keyboard shortcuts, the undo history file, batch-rename patterns, archives (zip, tar, 7z and rar, including names that try to escape the target folder, passwords, and changing a zip in place), listings inside archives, the whole-computer index and its saved file, folder sizes, file types, programs and theme icons of a Linux desktop, text detection and text search for previews, reading the pages and text of a PDF, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, verification, the holding area, undo and redo), recycle-and-restore, and the data handed to other applications during a drag.
+The tests cover sorting, matching, search filters, path handling, the settings file, keyboard shortcuts, the undo history file, batch-rename patterns, archives (zip, tar, 7z and rar, including names that try to escape the target folder, passwords, and changing a zip in place), listings inside archives, the whole-computer index and its saved file, folder sizes, file types, programs and theme icons of a Linux desktop, text detection and text search for previews, reading the pages and text of a PDF, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, verification, the holding area, undo and redo), recycle-and-restore, the data handed to other applications during a drag, and the SFTP client against a small server that runs inside the tests (addresses, copies in both directions and within a server, short answers, names that try to leave the target folder, a lost connection, a cancelled copy).
 
 The interface can also be driven by script and checked from screenshots; the options are listed at the top of `src/main.rs`.
 
@@ -339,7 +348,6 @@ The interface can also be driven by script and checked from screenshots; the opt
 Not implemented:
 
 - macOS support.
-- A built-in SFTP client. On Linux, `sftp://` places are mounted through the desktop; on Windows there is no way to open them.
 - Sync status for cloud folders on Linux.
 - Automatic updates.
 - Translations.
@@ -354,6 +362,7 @@ Known gaps:
 - Only zip archives can be changed in place, and a zip that is split over several files or carries a program in front of it is refused.
 - The saved search index can be out of date for the first seconds after a start, until the fresh scan has finished.
 - Searching inside an archive only filters the folder on screen.
+- On a server (`sftp://`): no thumbnails, previews, folder sizes, search below the folder or properties; a folder does not refresh by itself when it changes there (F5 does); a copy is not verified after it is made; an archive on a server is fetched and opened by its usual program instead of opening like a folder; and what a program saves after a file was opened from a server stays in the temporary copy. On Windows, files there show the drawn icons, and names that Windows cannot hold (with a backslash, or reserved ones such as `NUL`) are left out of a listing or of a download.
 
 ## Contributing
 

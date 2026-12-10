@@ -449,7 +449,7 @@ impl Settings {
         let start = match &self.start {
             StartIn::Home => "home".to_string(),
             StartIn::Last => "last".to_string(),
-            StartIn::Folder(p) => p.to_string_lossy().into_owned(),
+            StartIn::Folder(p) => crate::platform::path_text(p),
         };
         let sort = match self.sort {
             SortKey::Name => "name",
@@ -503,16 +503,16 @@ impl Settings {
         put("ascending", on(self.asc).into());
         put("preview_pane", on(self.preview).into());
         if let Some(last) = &self.last_folder {
-            put("last_folder", last.to_string_lossy().into_owned());
+            put("last_folder", crate::platform::path_text(last));
         }
         for p in &self.pinned {
-            put("pin", p.to_string_lossy().into_owned());
+            put("pin", crate::platform::path_text(p));
         }
         for p in &self.recent {
-            put("recent", p.to_string_lossy().into_owned());
+            put("recent", crate::platform::path_text(p));
         }
         for p in &self.network {
-            put("network", p.to_string_lossy().into_owned());
+            put("network", crate::platform::path_text(p));
         }
         for (folder, shown) in &self.folder_size_rules {
             put(if *shown { "sizes_on" } else { "sizes_off" }, folder.to_string_lossy().into_owned());
@@ -693,7 +693,7 @@ mod tests {
             last_folder: Some(PathBuf::from("/tmp/x y")),
             pinned: vec![PathBuf::from("/a b/c"), PathBuf::from("/d")],
             recent: vec![PathBuf::from("/r1")],
-            network: vec![PathBuf::from("//server/share")],
+            network: vec![PathBuf::from("//server/share"), PathBuf::from("sftp://me@box/srv/data").join("deeper")],
             side_sections_off: vec![SideSection::Recent, SideSection::Extra],
             side_removed: vec![PathBuf::from("/home/me/Music"), PathBuf::new()],
         };

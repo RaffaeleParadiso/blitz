@@ -129,11 +129,17 @@ fn temp_base() -> PathBuf {
     std::env::temp_dir().join("blitz-open")
 }
 
+/// A new folder for one file that is opened from where no program could
+/// read it (inside an archive, on a server). Not created yet.
+pub fn temp_folder() -> PathBuf {
+    static SEQ: AtomicU32 = AtomicU32::new(0);
+    temp_base().join(format!("{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)))
+}
+
 /// Unpacks one file to a temporary folder and opens it with its default
 /// application. Runs on its own thread; problems are reported through `notes`.
 pub fn open_item(file: PathBuf, inner: String, notes: Sender<String>) {
-    static SEQ: AtomicU32 = AtomicU32::new(0);
-    let folder = temp_base().join(format!("{}-{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)));
+    let folder = temp_folder();
     std::thread::spawn(move || {
         let result = std::fs::create_dir_all(&folder).and_then(|()| archive::extract_items(&file, &[inner], &folder, &AtomicBool::new(false), &AtomicU64::new(0)));
         let outcome = match result {

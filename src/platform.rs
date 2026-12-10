@@ -243,6 +243,10 @@ pub fn parent_of(path: &Path) -> Option<PathBuf> {
     if path.as_os_str().is_empty() {
         return None;
     }
+    // The top folder of a server: above it is the list of drives, if any.
+    if crate::remote::locate(path).is_some_and(|(_, folder)| folder == "/") {
+        return cfg!(windows).then(PathBuf::new);
+    }
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => Some(p.to_path_buf()),
         _ if cfg!(windows) => Some(PathBuf::new()),
@@ -265,6 +269,20 @@ pub fn display_name(path: &Path) -> String {
     }
 }
 
+/// A path as it is shown and copied: a folder on a server as its address.
+pub fn path_text(path: &Path) -> String {
+    crate::remote::show(path).unwrap_or_else(|| path.to_string_lossy().into_owned())
+}
+
+/// The name a saved network place has in the sidebar.
+pub fn place_label(path: &Path) -> String {
+    match crate::remote::locate(path) {
+        Some((host, folder)) if folder == "/" => host.name,
+        Some((host, _)) => format!("{} on {}", display_name(path), host.name),
+        None => display_name(path),
+    }
+}
+
 /// Turns address-bar input into a path: strips quotes, expands `~`, and
 /// translates between Windows and WSL spellings so that either form can be
 /// pasted on either side (`C:\Users` <-> `/mnt/c/Users`).
@@ -275,6 +293,11 @@ pub fn normalize_input(text: &str) -> PathBuf {
     }
     if t == "~" {
         return home_dir();
+    }
+    match crate::remote::typed(t) {
+        Some(Ok(crate::remote::Typed::Folder(path))) => return path,
+        Some(Ok(crate::remote::Typed::Home(host))) => return crate::remote::path_of(&host, "/"),
+        _ => {}
     }
     if let Some(rest) = t.strip_prefix("~/").or_else(|| t.strip_prefix("~\\")) {
         return home_dir().join(rest);
@@ -642,10 +665,10 @@ pub fn open_terminal(dir: &Path) -> Result<(), String> {
 /// Turns what the user typed into a folder path for a network place.
 ///
 /// Windows shares are ordinary paths (`\\server\share`), so `smb://` addresses
-/// are simply rewritten. On Linux, `smb://` and `sftp://` addresses are handed
-/// to the desktop's own mounting service (`gio mount`), which exposes them as
-/// folders. There is no built-in SFTP client: on Windows those need to be
-/// mounted as a drive by another tool first.
+/// are simply rewritten. On Linux, `smb://` addresses are handed to the
+/// desktop's own mounting service (`gio mount`), which exposes them as
+/// folders. `sftp://` addresses never get here: those are opened by the
+/// built-in client (see `remote`).
 pub fn network_place(typed: &str) -> Result<PathBuf, String> {
     let text = typed.trim().trim_matches('"').trim();
     if text.is_empty() {

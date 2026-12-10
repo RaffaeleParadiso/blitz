@@ -86,6 +86,8 @@ pub enum OpKind {
     ChangeZip { archive: PathBuf, change: crate::archive::Change },
     /// Replay recorded atoms: forwards (redo) or backwards (undo).
     Replay { atoms: Vec<Atom>, backward: bool },
+    /// Work on a server reached over SFTP, or a copy to or from one.
+    Remote(crate::remote::Job),
 }
 
 impl OpKind {
@@ -101,6 +103,7 @@ impl OpKind {
             OpKind::ChangeZip { .. } => "Updating the archive",
             OpKind::Replay { backward: true, .. } => "Undoing",
             OpKind::Replay { backward: false, .. } => "Redoing",
+            OpKind::Remote(job) => job.title(),
         }
     }
 }
@@ -168,6 +171,7 @@ pub fn start(kind: OpKind, holding: Option<PathBuf>, verify: bool, ctx: Context)
             })
         }
         OpKind::Trash { paths } | OpKind::Delete { paths } => paths.first().and_then(|p| p.parent()).map(Path::to_path_buf),
+        OpKind::Remote(job) => job.affects(),
         OpKind::Replay { atoms, backward } => {
             let landing = |a: &Atom| match (a, backward) {
                 (Atom::Move(from, _), true) => from.clone(),
@@ -355,6 +359,13 @@ impl Worker {
                 self.tick();
             }
             OpKind::Replay { atoms, backward } => self.replay(atoms, backward),
+            OpKind::Remote(job) => {
+                // Nothing on a server can be undone, so nothing is recorded for the history.
+                let done = crate::remote::run(job, &self.p, &self.ctx);
+                self.out.created = done.created;
+                self.out.errors = done.errors;
+                self.failures = done.failures;
+            }
         }
     }
 

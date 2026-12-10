@@ -46,6 +46,15 @@ pub fn list(path: PathBuf, ctx: Context) -> Load {
                 #[cfg(windows)]
                 let _ = tx.send(Msg::Chunk(crate::platform::drive_entries()));
                 Ok(())
+            } else if crate::remote::is_remote(&path) {
+                // A folder on a server: asked for over SFTP.
+                match crate::remote::locate(&path) {
+                    Some((host, folder)) => crate::remote::list(&host, &folder, &flag, &mut |batch| {
+                        let _ = tx.send(Msg::Chunk(batch));
+                        ctx.request_repaint();
+                    }),
+                    None => Err(std::io::Error::other("That is not a usable sftp address.")),
+                }
             } else if let Some((file, inner)) = crate::arcview::locate(&path) {
                 // A folder inside an archive: listed from its table of contents.
                 crate::arcview::entries(&file, &inner).map(|batch| {

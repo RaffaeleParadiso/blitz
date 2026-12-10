@@ -31,6 +31,7 @@ mod loader;
 mod ops;
 mod platform;
 mod preview;
+mod remote;
 mod rename;
 mod settings;
 mod tab;
@@ -67,6 +68,10 @@ fn choose_display_backend() {
 }
 
 fn main() -> eframe::Result {
+    // Started by ssh to put a question to the window that is already open.
+    if let Some(code) = remote::askpass_main() {
+        std::process::exit(code);
+    }
     #[cfg(unix)]
     choose_display_backend();
 

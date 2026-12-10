@@ -175,6 +175,8 @@ pub enum Action {
     ConfirmNetwork,
     /// The password typed for an archive: remember it and try again.
     ConfirmPassword,
+    /// Give `ssh` the answer to what it asked.
+    AnswerSsh,
     RemoveNetwork(PathBuf),
     TogglePreview,
     ApplyBulkRename,
@@ -271,6 +273,17 @@ pub enum Dialog {
     Clash { job: u64, items: Vec<ops::ClashInfo>, choices: Vec<Option<Clash>>, moving: bool },
     /// An archive wants a password (`wrong`: the one given did not open it).
     Password { archive: PathBuf, wrong: bool, retry: Retry, focus: bool },
+    /// `ssh` cannot connect to a server without an answer: a password, or
+    /// whether a server seen for the first time is to be trusted.
+    Ask { question: crate::remote::Question, focus: bool },
+}
+
+/// The home folder of a server, looked up in the background for a tab.
+struct Home {
+    tab: u64,
+    found: Result<PathBuf, String>,
+    /// Also keep it in the sidebar as a network place.
+    keep: bool,
 }
 
 /// What to do again once the password for an archive has been typed.
@@ -434,6 +447,10 @@ pub struct App {
     transfers_dismissed: bool,
     /// Text typed in the "add network place" dialog.
     pub network_text: String,
+    /// What `ssh` asks before it can connect to a server.
+    questions: Receiver<crate::remote::Question>,
+    homes_tx: Sender<Home>,
+    homes_rx: Receiver<Home>,
     /// What is typed in the password dialog. Emptied as soon as it has been used.
     pub password_text: String,
     /// The file last opened from inside an archive (archive, path inside), to
@@ -547,6 +564,7 @@ impl App {
             platform::folder_openers();
         });
         let (notes_tx, notes_rx) = channel();
+        let (homes_tx, homes_rx) = channel();
         let fs_dirty = Arc::new(AtomicBool::new(false));
         let index = Index::new();
         let index_stale = Arc::new(AtomicBool::new(false));
@@ -578,8 +596,8 @@ impl App {
 
         let mut cache = DirCache::default();
         let start = opts.start.unwrap_or_else(|| match &prefs.start {
-            settings::StartIn::Folder(p) if p.is_dir() => p.clone(),
-            settings::StartIn::Last => prefs.last_folder.clone().filter(|p| p.is_dir()).unwrap_or_else(platform::home_dir),
+            settings::StartIn::Folder(p) if p.is_dir() || crate::remote::is_remote(p) => p.clone(),
+            settings::StartIn::Last => prefs.last_folder.clone().filter(|p| p.is_dir() || crate::remote::is_remote(p)).unwrap_or_else(platform::home_dir),
             _ => platform::home_dir(),
         });
         let first = Tab::new(1, start, (prefs.sort, prefs.asc), &mut cache, ctx);
@@ -626,6 +644,9 @@ impl App {
             capture_adds: false,
             transfers_dismissed: false,
             network_text: String::new(),
+            questions: crate::remote::attach(ctx),
+            homes_tx,
+            homes_rx,
             password_text: String::new(),
             opened_from_archive: None,
             drag: None,
@@ -857,6 +878,29 @@ impl App {
             }
         }
 
+        // ssh has a question, and nothing else is being asked.
+        if self.dialog.is_none() {
+            if let Ok(question) = self.questions.try_recv() {
+                self.password_text.clear();
+                self.dialog = Some(Dialog::Ask { question, focus: true });
+            }
+        }
+        while let Ok(home) = self.homes_rx.try_recv() {
+            match home.found {
+                Ok(path) => {
+                    if home.keep && !self.settings.network.contains(&path) {
+                        self.settings.network.push(path.clone());
+                        self.save_settings();
+                    }
+                    let hidden = self.settings.show_hidden;
+                    if let Some(tab) = self.tabs.iter_mut().find(|t| t.id == home.tab) {
+                        tab.navigate(path, &mut self.cache, ctx, hidden);
+                    }
+                }
+                Err(why) => self.complain(why),
+            }
+        }
+
         let hidden = self.settings.show_hidden;
         let mut locked = None;
         for (i, tab) in self.tabs.iter_mut().enumerate() {
@@ -945,7 +989,8 @@ impl App {
         // Keep the folder watcher pointed at the active tab.
         let want = Some(self.tab().path.clone()).filter(|p| !p.as_os_str().is_empty());
         if want != self.watched {
-            let _ = self.watch_tx.send(want.clone());
+            // A folder on a server cannot be watched: F5 shows what changed there.
+            let _ = self.watch_tx.send(want.clone().filter(|p| !crate::remote::is_remote(p)));
             if let Some(folder) = &want {
                 self.settings.visited(folder);
             }
@@ -1035,6 +1080,9 @@ impl App {
                     "Unpacking" if !done.created.is_empty() => Some(format!("Extracted {}", items(done.created.len() as u64))),
                     "Compressing" if !done.created.is_empty() => Some(format!("Created “{}”", done.created[0])),
                     "Updating the archive" if clean && !done.cancelled => Some("Archive updated".to_string()),
+                    "Uploading" if !done.created.is_empty() => Some(format!("Uploaded {}", items(done.created.len() as u64))),
+                    "Downloading" if !done.created.is_empty() => Some(format!("Downloaded {}", items(done.created.len() as u64))),
+                    "Deleting from the server" if clean && !done.cancelled => Some(format!("Deleted {} from the server", items(n))),
                     "Deleting" if done.erased > 0 => Some(format!("Deleted {} for good (this drive has no undo)", items(done.erased))),
                     "Deleting" if n > 0 => Some(format!("Deleted {}  ·  Ctrl+Z can still undo this for {minutes} min", items(n))),
                     _ => None,
@@ -1416,12 +1464,39 @@ impl App {
                 return;
             }
         }
+        // A folder on a server: its items are not files a program here could
+        // read, and what would need them to be is not offered.
+        if self.tab().remote
+            && matches!(
+                action,
+                Action::NewFile
+                    | Action::Compress(_)
+                    | Action::Extract
+                    | Action::Properties
+                    | Action::Terminal(_)
+                    | Action::OpenWith(_)
+                    | Action::OpenFileWith(..)
+                    | Action::OpenFolderWith(..)
+                    | Action::FolderSizesHere
+                    | Action::DeepSearch(_)
+            )
+        {
+            self.say("Not available for a folder on a server: copy the items to this computer first");
+            return;
+        }
         match action {
             Action::Navigate(path) => {
                 self.address_edit = None;
                 self.tabs[self.active].navigate(path, &mut self.cache, ctx, hidden);
             }
             Action::NavigateTyped(text) => {
+                if let Some(typed) = crate::remote::typed(&text) {
+                    match typed {
+                        Ok(place) => self.open_remote(place, false, ctx),
+                        Err(why) => self.complain(why),
+                    }
+                    return;
+                }
                 let path = platform::normalize_input(&text);
                 // A file path opens its folder with the file selected (an archive opens like a folder).
                 let browsable = path.file_name().is_some_and(|n| crate::arcview::can_browse(&n.to_string_lossy()));
@@ -1481,7 +1556,7 @@ impl App {
             Action::OpenSelection => {
                 if let Some(vi) = self.tab().single_selected() {
                     self.open_row(vi, ctx);
-                } else if self.tab().archive.is_none() {
+                } else if self.tab().archive.is_none() && !self.tab().remote {
                     let tab = self.tab();
                     let files: Vec<PathBuf> = (0..tab.view.len())
                         .filter(|&vi| tab.entry(vi).selected && !tab.entry(vi).is_dir())
@@ -1511,8 +1586,8 @@ impl App {
                 if paths.is_empty() || self.tab().path.as_os_str().is_empty() {
                     return;
                 }
-                if self.tab().archive.is_some() {
-                    // Out of an archive there is no recycle bin to go to: always ask.
+                if self.tab().archive.is_some() || self.tab().remote {
+                    // Out of an archive, or on a server, there is no recycle bin to go to: always ask.
                     self.dialog = Some(Dialog::ConfirmDelete { paths, permanent: true });
                 } else if permanent || self.settings.confirm_recycle {
                     self.dialog = Some(Dialog::ConfirmDelete { paths, permanent });
@@ -1522,6 +1597,10 @@ impl App {
             }
             Action::ConfirmedDelete { paths, permanent } => {
                 self.dialog = None;
+                if paths.first().is_some_and(|p| crate::remote::is_remote(p)) {
+                    self.run_op(OpKind::Remote(crate::remote::Job::Delete { paths }), ctx);
+                    return;
+                }
                 if let Some((archive, folder)) = self.tab().archive.clone() {
                     let gone = paths.iter().filter_map(|p| Some(crate::arcview::join(&folder, &p.file_name()?.to_string_lossy()))).collect();
                     self.run_op(OpKind::ChangeZip { archive, change: crate::archive::Change::Remove(gone) }, ctx);
@@ -1531,7 +1610,9 @@ impl App {
             }
             Action::Rename => {
                 let tab = self.tab();
-                if tab.sel_count > 1 && tab.archive.is_some() {
+                if tab.sel_count > 1 && tab.remote {
+                    self.say("On a server items are renamed one at a time");
+                } else if tab.sel_count > 1 && tab.archive.is_some() {
                     self.say("Inside an archive items are renamed one at a time");
                 } else if tab.sel_count > 1 && !tab.path.as_os_str().is_empty() {
                     let paths = tab.selected_paths();
@@ -1553,7 +1634,7 @@ impl App {
                 if paths.is_empty() {
                     paths.push(self.tab().path.clone());
                 }
-                let text: Vec<String> = paths.iter().map(|p| p.to_string_lossy().into_owned()).collect();
+                let text: Vec<String> = paths.iter().map(|p| platform::path_text(p)).collect();
                 ctx.copy_text(text.join("\n"));
                 self.say("Path copied");
             }
@@ -1577,7 +1658,7 @@ impl App {
                 self.say(if hidden { "Showing hidden items" } else { "Hidden items are hidden again" });
             }
             Action::EditAddress => {
-                self.address_edit = Some(self.tab().path.to_string_lossy().into_owned());
+                self.address_edit = Some(platform::path_text(&self.tab().path));
                 self.address_focus = true;
             }
             Action::FocusSearch => self.focus_search = true,
@@ -1675,6 +1756,13 @@ impl App {
             }
             Action::ConfirmNetwork => {
                 self.dialog = None;
+                if let Some(typed) = crate::remote::typed(&self.network_text) {
+                    match typed {
+                        Ok(place) => self.open_remote(place, true, ctx),
+                        Err(why) => self.complain(why),
+                    }
+                    return;
+                }
                 match platform::network_place(&self.network_text) {
                     Ok(place) => {
                         if !self.settings.network.contains(&place) {
@@ -1708,6 +1796,11 @@ impl App {
                         crate::arcview::open_item(archive, inner, self.notes_tx.clone());
                     }
                 }
+            }
+            Action::AnswerSsh => {
+                let Some(Dialog::Ask { question, .. }) = self.dialog.take() else { return };
+                let answer = if question.yes_no() { "yes".to_string() } else { std::mem::take(&mut self.password_text) };
+                let _ = question.reply.send(Some(answer));
             }
             Action::RemoveNetwork(place) => {
                 self.settings.network.retain(|p| *p != place);
@@ -1864,10 +1957,36 @@ impl App {
             }
             Action::DropInto { sources, dest, copy } => self.transfer(sources, dest, !copy, ctx),
             Action::DragOut(paths) => {
-                // Items inside an archive are not files another application could take.
-                if self.tab().archive.is_none() {
+                // Items inside an archive or on a server are not files another application could take.
+                if self.tab().archive.is_none() && !self.tab().remote {
                     self.drag_out(paths, ctx);
                 }
+            }
+        }
+    }
+
+    /// Goes to a typed sftp address in the tab on screen. One without a
+    /// folder means the home folder, which the server has to be asked for.
+    /// With `keep`, the place is also added to the sidebar.
+    fn open_remote(&mut self, place: crate::remote::Typed, keep: bool, ctx: &Context) {
+        match place {
+            crate::remote::Typed::Folder(path) => {
+                if keep && !self.settings.network.contains(&path) {
+                    self.settings.network.push(path.clone());
+                    self.save_settings();
+                }
+                let hidden = self.settings.show_hidden;
+                self.address_edit = None;
+                self.tabs[self.active].navigate(path, &mut self.cache, ctx, hidden);
+            }
+            crate::remote::Typed::Home(host) => {
+                self.say(format!("Connecting to {}…", host.authority()));
+                let (tab, homes, ctx) = (self.tab().id, self.homes_tx.clone(), ctx.clone());
+                std::thread::spawn(move || {
+                    let found = crate::remote::home(&host).map_err(|e| e.to_string());
+                    let _ = homes.send(Home { tab, found, keep });
+                    ctx.request_repaint();
+                });
             }
         }
     }
@@ -1889,6 +2008,14 @@ impl App {
         let (is_dir, name) = (entry.is_dir(), entry.fname().to_string());
         if is_dir {
             self.tabs[self.active].navigate(path, &mut self.cache, ctx, hidden);
+        } else if self.tab().remote {
+            if crate::remote::runs_when_opened(&name) {
+                self.say(format!("{name} is a program or script, which is not run straight from a server: copy it to this computer first"));
+                return;
+            }
+            // A file on a server: fetched to a temporary place and opened from there.
+            self.say(format!("Fetching {name} from the server…"));
+            crate::remote::open_item(path, self.notes_tx.clone());
         } else if let Some((archive, folder)) = self.tab().archive.clone() {
             // A file inside an archive: unpacked to a temporary place and opened from there.
             self.say(format!("Opening {name} from the archive…"));
@@ -1990,6 +2117,7 @@ impl App {
             OpKind::Compress { .. } => "new archive",
             OpKind::ChangeZip { .. } => "archive change",
             OpKind::Replay { .. } => "change",
+            OpKind::Remote(_) => "change on a server",
         };
         self.start_job(kind, Record::New(what), ctx);
     }
@@ -2025,8 +2153,8 @@ impl App {
             return;
         }
         let n = paths.len();
-        if self.tab().archive.is_some() {
-            // Items inside an archive are not files other apps could paste, and
+        if self.tab().archive.is_some() || self.tab().remote {
+            // Items inside an archive or on a server are not files other apps could paste, and
             // whatever files the system clipboard held must not be pasted instead.
             if let Some(c) = self.clipboard() {
                 let _ = c.clear();
@@ -2078,6 +2206,18 @@ impl App {
             return;
         }
         // Everything picked in one go comes from one folder, so the first item tells.
+        let (from_server, to_server) = (crate::remote::locate(&sources[0]).map(|at| at.0), crate::remote::locate(&dest).map(|at| at.0));
+        if from_server.is_some() || to_server.is_some() || crate::remote::is_remote(&dest) {
+            let in_archive = |p: &Path| !crate::remote::is_remote(p) && crate::arcview::locate(p).is_some();
+            if in_archive(&dest) || sources[0].parent().is_some_and(in_archive) {
+                self.say("Between a server and an archive, copy the items to a folder of this computer first");
+                return;
+            }
+            // Items really move only within one server; anywhere else they are copied.
+            let within = from_server.is_some() && from_server == to_server;
+            self.run_op(OpKind::Remote(crate::remote::Job::Copy { sources, dest, moving: moving && within }), ctx);
+            return;
+        }
         let from_archive = sources[0].parent().and_then(crate::arcview::locate);
         if let Some((archive, folder)) = crate::arcview::locate(&dest) {
             // Into an archive: possible for a zip, and always a copy.
@@ -2115,6 +2255,17 @@ impl App {
         let old_path = self.tab().path.join(&rename.original);
         let old_name = old_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
         if new_name.is_empty() || new_name == old_name {
+            return;
+        }
+        if self.tab().remote {
+            if !crate::remote::plain_name(new_name) {
+                self.complain("That name contains characters that are not allowed.");
+            } else if self.tab().entries.iter().any(|e| *e.name == *new_name) {
+                self.complain(format!("“{new_name}” already exists here."));
+            } else {
+                let to = old_path.with_file_name(new_name);
+                self.run_op(OpKind::Remote(crate::remote::Job::Rename { from: old_path, to }), ctx);
+            }
             return;
         }
         if let Some((archive, folder)) = self.tab().archive.clone() {
@@ -2157,6 +2308,17 @@ impl App {
         let tab = self.tab();
         if tab.path.as_os_str().is_empty() || tab.search.is_some() {
             self.complain("Open a folder first.");
+            return;
+        }
+        if tab.remote {
+            let mut name = "New folder".to_string();
+            let mut n = 2;
+            while tab.entries.iter().any(|e| *e.name == *name) {
+                name = format!("New folder ({n})");
+                n += 1;
+            }
+            let path = tab.path.join(name);
+            self.run_op(OpKind::Remote(crate::remote::Job::NewFolder { path }), ctx);
             return;
         }
         if let Some((archive, inner)) = tab.archive.clone() {
@@ -2246,7 +2408,9 @@ impl App {
         let paused = self.ops.iter().any(|job| job.run.progress.paused.load(Ordering::Relaxed));
         let wants_pause = matches!(self.hooks.first(), Some(Hook::Do(name)) if name == "pause");
         let working = !self.ops.is_empty() && !matches!(self.dialog, Some(Dialog::Clash { .. })) && !paused && !wants_pause;
-        self.tab().loading || working || !self.inject.is_empty() || self.pending_shot.is_some()
+        // Nor does a folder that cannot load until a question from ssh is answered.
+        let loading = self.tab().loading && !matches!(self.dialog, Some(Dialog::Ask { .. }));
+        loading || working || !self.inject.is_empty() || self.pending_shot.is_some()
     }
 
     fn run_hooks(&mut self, ctx: &Context) {

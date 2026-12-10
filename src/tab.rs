@@ -103,6 +103,8 @@ pub struct Tab {
     /// Set while this tab shows the inside of an archive: the archive file and
     /// the folder inside it. Everything in such a tab is read-only.
     pub archive: Option<(PathBuf, String)>,
+    /// Set while this tab shows a folder on a server (see `remote`).
+    pub remote: bool,
 
     /// Keyboard cursor and range-selection anchor, as indices into `view`.
     pub focus: Option<usize>,
@@ -150,6 +152,7 @@ impl Tab {
             search_inside: false,
             everywhere: None,
             archive: None,
+            remote: false,
             focus: None,
             anchor: None,
             sel_count: 0,
@@ -239,7 +242,8 @@ impl Tab {
             self.select_after_load.push(child);
         }
 
-        self.archive = crate::arcview::locate(&path);
+        self.remote = crate::remote::is_remote(&path);
+        self.archive = if self.remote { None } else { crate::arcview::locate(&path) };
         self.path = path;
         self.filter.clear();
         self.search = None;
@@ -312,7 +316,7 @@ impl Tab {
     /// Searches the current folder and everything below it for the filter text.
     pub fn start_search(&mut self, ctx: &Context, show_hidden: bool, inside_files: bool) {
         let query = self.filter.trim().to_string();
-        let in_archive = self.archive.is_some() && self.everywhere.is_none();
+        let in_archive = (self.archive.is_some() || self.remote) && self.everywhere.is_none();
         if query.is_empty() || in_archive || (self.path.as_os_str().is_empty() && self.everywhere.is_none()) {
             return;
         }
