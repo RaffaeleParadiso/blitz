@@ -1381,6 +1381,15 @@ fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Actio
         if let Some(vi) = single.filter(|&vi| cfg!(windows) && !tab.entry(vi).is_dir()) {
             item(ui, "Open with…", "", true, Action::OpenWith(tab.entry_path(vi)));
         }
+        // A folder has no chooser in the system: list the programs registered for folders.
+        if let Some(vi) = single.filter(|&vi| tab.entry(vi).is_dir() && !platform::folder_openers().is_empty()) {
+            let folder = tab.entry_path(vi);
+            ui.menu_button("Open with", |ui| {
+                for (index, opener) in platform::folder_openers().iter().enumerate() {
+                    item(ui, &opener.label, "", true, Action::OpenFolderWith(folder.clone(), index));
+                }
+            });
+        }
         if let Some(vi) = single.filter(|&vi| !tab.entry(vi).is_dir() && crate::arcview::can_browse(tab.entry(vi).fname())) {
             item(ui, "Open in new tab", "Middle-click", true, Action::NewTabAt(tab.entry_path(vi)));
         }

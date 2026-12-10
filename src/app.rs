@@ -171,6 +171,8 @@ pub enum Action {
     Compress,
     /// Let the user pick the program to open a file with.
     OpenWith(PathBuf),
+    /// Open a folder with entry N of `platform::folder_openers`.
+    OpenFolderWith(PathBuf, usize),
     /// The answer to "these names already exist"; `None` cancels the operation.
     AnswerClash(Option<Clash>),
     /// Files dragged inside the window were dropped on a folder.
@@ -485,6 +487,10 @@ impl App {
 
         let (side_tx, side_rx) = channel();
         platform::scan_sidebar(side_tx.clone(), ctx.clone());
+        // Read the programs offered for folders now, so the right-click menu never waits for it.
+        std::thread::spawn(|| {
+            platform::folder_openers();
+        });
         let (notes_tx, notes_rx) = channel();
         let fs_dirty = Arc::new(AtomicBool::new(false));
         let index = Index::new();
@@ -1273,7 +1279,7 @@ impl App {
                 self.say(READ_ONLY_ARCHIVE);
                 return;
             }
-            if matches!(action, Action::Properties | Action::Terminal | Action::OpenWith(_)) {
+            if matches!(action, Action::Properties | Action::Terminal | Action::OpenWith(_) | Action::OpenFolderWith(..)) {
                 self.say("Not available inside an archive: extract the items first");
                 return;
             }
@@ -1611,6 +1617,11 @@ impl App {
             }
             Action::OpenWith(path) => {
                 if let Err(e) = platform::open_with(&path) {
+                    self.complain(e);
+                }
+            }
+            Action::OpenFolderWith(path, opener) => {
+                if let Err(e) = platform::open_folder_with(&path, opener) {
                     self.complain(e);
                 }
             }

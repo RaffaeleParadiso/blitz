@@ -355,6 +355,191 @@ pub fn open_with(path: &Path) -> Result<(), String> {
     }
 }
 
+/// A program the system offers for opening a folder: its file manager, an
+/// editor, a terminal ("Open Git Bash here") and so on.
+pub struct FolderOpener {
+    /// As the system words it in its own right-click menu.
+    pub label: String,
+    /// The system's name for the command.
+    #[cfg_attr(unix, allow(dead_code))]
+    verb: String,
+}
+
+/// The programs registered for folders, read once: a program installed
+/// later shows up the next time Blitz starts. The first call reads the
+/// registry, so `App::new` makes it on a background thread.
+pub fn folder_openers() -> &'static [FolderOpener] {
+    static LIST: std::sync::OnceLock<Vec<FolderOpener>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        #[cfg(windows)]
+        {
+            let mut list = registered_folder_verbs();
+            list.sort_by_cached_key(|opener| opener.label.to_lowercase());
+            // "explore" is Explorer's own command, whatever opens folders by default.
+            list.insert(0, FolderOpener { label: "File Explorer".to_string(), verb: "explore".to_string() });
+            list
+        }
+        #[cfg(unix)]
+        {
+            Vec::new()
+        }
+    })
+}
+
+/// Opens a folder with entry `opener` of [`folder_openers`].
+pub fn open_folder_with(path: &Path, opener: usize) -> Result<(), String> {
+    let Some(opener) = folder_openers().get(opener) else {
+        return Err("That program is not offered for folders any more.".to_string());
+    };
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+        let verb = wide(&opener.verb);
+        let folder = wide(&path.to_string_lossy());
+        // SAFETY: every pointer is a NUL-terminated buffer that outlives the call.
+        let result = unsafe { ShellExecuteW(std::ptr::null_mut(), verb.as_ptr(), folder.as_ptr(), std::ptr::null(), folder.as_ptr(), SW_SHOWNORMAL) };
+        // By the system's convention anything above 32 means it started.
+        if result as usize > 32 { Ok(()) } else { Err(format!("Could not open {} with {}", display_name(path), opener.label)) }
+    }
+    #[cfg(unix)]
+    {
+        let _ = (path, opener);
+        Err("Open with is not available on this system yet.".to_string())
+    }
+}
+
+/// Menu text as programs register it ("Open Git Ba&sh here"), without the
+/// mark in front of its keyboard letter.
+#[cfg(any(windows, test))]
+fn plain_label(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    let mut chars = raw.chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '&' {
+            // "&&" stands for a real ampersand.
+            if chars.peek() == Some(&'&') {
+                chars.next();
+                out.push('&');
+            }
+            continue;
+        }
+        out.push(c);
+    }
+    out.trim().to_string()
+}
+
+#[cfg(windows)]
+fn wide(text: &str) -> Vec<u16> {
+    text.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+/// The commands other programs added to the right-click menu of folders.
+#[cfg(windows)]
+fn registered_folder_verbs() -> Vec<FolderOpener> {
+    let mut list: Vec<FolderOpener> = Vec::new();
+    for class in ["Directory", "Folder"] {
+        let shell = format!("{class}\\shell");
+        for verb in registry::subkeys(&shell) {
+            let key = format!("{shell}\\{verb}");
+            let command = format!("{key}\\command");
+            // Only entries that start a program: Explorer's own ones (new
+            // window, pin to Quick access...) hand over to a system component.
+            let starts_program = registry::text(&command, "").is_some_and(|line| !line.trim().is_empty()) && !registry::has(&command, "DelegateExecute");
+            let hidden = ["ProgrammaticAccessOnly", "LegacyDisable", "HideBasedOnVelocityId"].iter().any(|flag| registry::has(&key, flag));
+            let known = verb.eq_ignore_ascii_case("Blitz") || list.iter().any(|opener| opener.verb.eq_ignore_ascii_case(&verb));
+            if !starts_program || hidden || known {
+                continue;
+            }
+            let raw = registry::text(&key, "MUIVerb").or_else(|| registry::text(&key, "")).unwrap_or_default();
+            // "@some.dll,-123" points at a text inside a program file.
+            let raw = if raw.starts_with('@') { registry::indirect(&raw).unwrap_or_default() } else { raw };
+            let label = plain_label(&raw);
+            list.push(FolderOpener { label: if label.is_empty() { verb.clone() } else { label }, verb });
+        }
+    }
+    list
+}
+
+/// Reading the part of the registry that describes file types.
+#[cfg(windows)]
+mod registry {
+    use super::wide;
+    use windows_sys::Win32::Foundation::ERROR_SUCCESS;
+    use windows_sys::Win32::System::Registry::{
+        HKEY, HKEY_CLASSES_ROOT, KEY_READ, RRF_NOEXPAND, RRF_RT_ANY, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyExW, RegGetValueW, RegOpenKeyExW,
+    };
+    use windows_sys::Win32::UI::Shell::SHLoadIndirectString;
+
+    fn until_nul(buffer: &[u16]) -> String {
+        let end = buffer.iter().position(|&c| c == 0).unwrap_or(buffer.len());
+        String::from_utf16_lossy(&buffer[..end])
+    }
+
+    /// The text value `name` of `key` ("" is the key's default value).
+    pub fn text(key: &str, name: &str) -> Option<String> {
+        let (key, name) = (wide(key), wide(name));
+        let mut buffer = [0u16; 2048];
+        let mut bytes = (buffer.len() * 2) as u32;
+        // SAFETY: the strings are NUL-terminated and `bytes` is the size of `buffer`.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CLASSES_ROOT,
+                key.as_ptr(),
+                name.as_ptr(),
+                RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND,
+                std::ptr::null_mut(),
+                buffer.as_mut_ptr().cast(),
+                &mut bytes,
+            )
+        };
+        (status == ERROR_SUCCESS).then(|| until_nul(&buffer))
+    }
+
+    /// Whether `key` has a value called `name`, of any kind.
+    pub fn has(key: &str, name: &str) -> bool {
+        let (key, name) = (wide(key), wide(name));
+        // SAFETY: the strings are NUL-terminated; nothing is written back.
+        let status = unsafe { RegGetValueW(HKEY_CLASSES_ROOT, key.as_ptr(), name.as_ptr(), RRF_RT_ANY, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()) };
+        status == ERROR_SUCCESS
+    }
+
+    /// The names of the keys directly under `key`.
+    pub fn subkeys(key: &str) -> Vec<String> {
+        let key = wide(key);
+        let mut handle: HKEY = std::ptr::null_mut();
+        // SAFETY: `key` is NUL-terminated and `handle` receives the opened key.
+        if unsafe { RegOpenKeyExW(HKEY_CLASSES_ROOT, key.as_ptr(), 0, KEY_READ, &mut handle) } != ERROR_SUCCESS {
+            return Vec::new();
+        }
+        let mut names = Vec::new();
+        for index in 0.. {
+            let mut buffer = [0u16; 256];
+            let mut len = buffer.len() as u32;
+            // SAFETY: `len` is the size of `buffer`; the optional outputs are not asked for.
+            let status = unsafe {
+                RegEnumKeyExW(handle, index, buffer.as_mut_ptr(), &mut len, std::ptr::null(), std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut())
+            };
+            if status != ERROR_SUCCESS {
+                break;
+            }
+            names.push(until_nul(&buffer));
+        }
+        // SAFETY: `handle` was opened above and is not used afterwards.
+        unsafe { RegCloseKey(handle) };
+        names
+    }
+
+    /// Resolves "@some.dll,-123" to the text it points at.
+    pub fn indirect(source: &str) -> Option<String> {
+        let source = wide(source);
+        let mut buffer = [0u16; 512];
+        // SAFETY: `source` is NUL-terminated and the size given is that of `buffer`.
+        let result = unsafe { SHLoadIndirectString(source.as_ptr(), buffer.as_mut_ptr(), buffer.len() as u32, std::ptr::null()) };
+        (result == 0).then(|| until_nul(&buffer)).filter(|text| !text.is_empty())
+    }
+}
+
 /// Opens a terminal in `dir`.
 pub fn open_terminal(dir: &Path) -> Result<(), String> {
     use std::process::Command;
@@ -602,6 +787,24 @@ pub fn os_drag_running() -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn menu_labels() {
+        assert_eq!(plain_label("Open Git Ba&sh here"), "Open Git Bash here");
+        assert_eq!(plain_label("Apri con C&ursor"), "Apri con Cursor");
+        assert_eq!(plain_label("Save && close "), "Save & close");
+        assert_eq!(plain_label(""), "");
+    }
+
+    /// File Explorer is always offered first; Blitz never offers itself.
+    #[cfg(windows)]
+    #[test]
+    fn folder_programs() {
+        let openers = folder_openers();
+        assert_eq!(openers[0].label, "File Explorer");
+        assert!(openers.iter().all(|opener| !opener.label.is_empty() && !opener.verb.eq_ignore_ascii_case("Blitz")));
+        assert!(open_folder_with(Path::new(r"C:\"), openers.len()).is_err());
+    }
 
     #[test]
     fn parents() {
