@@ -14,13 +14,16 @@ use eframe::egui::{
     TextEdit, TextStyle, Theme, TopBottomPanel, Ui, Vec2, pos2, vec2,
 };
 
-use crate::app::{Action, App, Band, Dialog, DragState, Pal, address_id, bulk_id, network_id, pin_field_id, rename_id, search_id, start_folder_id, text_focused};
+use crate::app::{
+    Action, App, Band, Dialog, DragState, Pal, address_id, bulk_id, network_id, pin_field_id, preview_find_id, preview_page_id, rename_id, search_id,
+    start_folder_id, text_focused,
+};
 use crate::keys::Command;
 use crate::fsx::{self, SortKey};
 use crate::icons::{self, Glyph};
 use crate::ops::Clash;
 use crate::platform::{self, Place, PlaceIcon};
-use crate::preview::{Content, Subject};
+use crate::preview::{Content, FindNote, Preview, Subject};
 use crate::settings::{ACCENTS, DateStyle, Density, Settings, SideSection, StartIn, ThemeChoice, ViewMode};
 use crate::tab::{Rename, Tab};
 use crate::thumbs;
@@ -164,13 +167,24 @@ pub fn draw(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) 
         });
 
     if app.settings.preview {
+        // As wide as the user drags it, as long as the sidebar and a strip of the list stay.
+        let widest = (ctx.content_rect().width() - 380.0).max(320.0);
         SidePanel::right("preview")
             .resizable(true)
             .default_width(320.0)
-            .width_range(220.0..=720.0)
+            .width_range(220.0..=widest)
             .frame(plain(pal.panel))
             .show_separator_line(false)
-            .show(ctx, |ui| preview_pane(app, ui, pal));
+            .show(ctx, |ui| {
+                // A panel takes the width of what it holds. The pane keeps the
+                // width the user gave it instead, whatever it shows: so it is
+                // drawn in a region of its own that the panel does not measure.
+                let rect = ui.max_rect();
+                ui.expand_to_include_rect(rect);
+                let mut pane = ui.new_child(egui::UiBuilder::new().max_rect(rect));
+                pane.set_clip_rect(rect);
+                preview_pane(app, &mut pane, pal);
+            });
     }
 
     CentralPanel::default().frame(plain(pal.bg)).show(ctx, |ui| central(app, ui, pal, actions));
@@ -2055,6 +2069,43 @@ fn settings_screen(parts: SettingsParts<'_>, ui: &mut Ui, ctx: &Context, pal: &P
 // Preview pane
 // ---------------------------------------------------------------------------
 
+/// What the controls of the preview pane ask for; carried out once the pane is drawn.
+enum PreviewAsk {
+    /// Turn to this page; `true` shows its end first.
+    Turn(usize, bool),
+    FindChanged,
+    /// To the next match (true) or the previous one.
+    FindStep(bool),
+}
+
+/// The search box of the preview pane with its two arrows. Enter goes to the
+/// next match and Shift+Enter to the previous one.
+fn preview_find(ui: &mut Ui, pal: &Pal, preview: &mut Preview, hint: &str, asks: &mut Vec<PreviewAsk>) {
+    // From the right: the two arrows, then the box takes exactly what is left.
+    // (A row even slightly wider than the pane would make the pane grow by itself.)
+    ui.allocate_ui_with_layout(vec2(ui.available_width(), 28.0), egui::Layout::right_to_left(Align::Center), |ui| {
+        ui.spacing_mut().item_spacing.x = 2.0;
+        let searching = !preview.find.applied().is_empty();
+        if icon_button(ui, pal, Glyph::Forward, searching, "Next match (Enter)") {
+            asks.push(PreviewAsk::FindStep(true));
+        }
+        if icon_button(ui, pal, Glyph::Back, searching, "Previous match (Shift+Enter)") {
+            asks.push(PreviewAsk::FindStep(false));
+        }
+        let field = TextEdit::singleline(&mut preview.find.query).id(preview_find_id()).hint_text(hint).desired_width(f32::INFINITY);
+        let resp = ui.add(field);
+        if resp.changed() {
+            asks.push(PreviewAsk::FindChanged);
+        }
+        let (enter, shift) = ui.input(|i| (i.key_pressed(Key::Enter), i.modifiers.shift));
+        if resp.lost_focus() && enter {
+            asks.push(PreviewAsk::FindStep(!shift));
+            // Stay in the box, so that Enter again goes on to the next one.
+            resp.request_focus();
+        }
+    });
+}
+
 fn preview_pane(app: &mut App, ui: &mut Ui, pal: &Pal) {
     let ctx = ui.ctx().clone();
     let edge = ui.max_rect();
@@ -2068,7 +2119,12 @@ fn preview_pane(app: &mut App, ui: &mut Ui, pal: &Pal) {
         Subject { path: tab.entry_path(vi), modified: e.modified, size: e.size, is_dir: e.is_dir(), kind: fsx::kind_of(e) }
     });
     app.preview.show(subject, &ctx);
-    let content = &app.preview.content;
+    // The content is lent to the drawing code below, so that the controls can
+    // change the rest of the preview (the search box, the page box) meanwhile.
+    let content = std::mem::replace(&mut app.preview.content, Content::Plain);
+    let preview = &mut app.preview;
+    let mut asks: Vec<PreviewAsk> = Vec::new();
+    let dimmer = pal.faint.lerp_to_gamma(pal.dim, 0.5);
 
     Frame::new().inner_margin(Margin::same(14)).show(ui, |ui| {
         ui.spacing_mut().item_spacing.y = 8.0;
@@ -2085,7 +2141,7 @@ fn preview_pane(app: &mut App, ui: &mut Ui, pal: &Pal) {
             } else {
                 title(ui, &tab.title());
                 ui.colored_label(pal.dim, format!("{} items", fsx::fmt_count(tab.view.len() as u64)));
-                ui.colored_label(pal.faint.lerp_to_gamma(pal.dim, 0.5), "Select a file to preview it.");
+                ui.colored_label(dimmer, "Select a file to preview it.");
             }
             return;
         };
@@ -2093,7 +2149,7 @@ fn preview_pane(app: &mut App, ui: &mut Ui, pal: &Pal) {
         let width = ui.available_width();
         let tall = (ui.available_height() * 0.62).max(120.0);
 
-        match content {
+        match &content {
             Content::Picture(texture) => {
                 let size = texture.size_vec2();
                 let scale = (width / size.x).min(tall / size.y).min(1.0);
@@ -2102,14 +2158,127 @@ fn preview_pane(app: &mut App, ui: &mut Ui, pal: &Pal) {
                 ui.painter().image(texture.id(), image, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
                 ui.painter().rect_stroke(image, 0.0, Stroke::new(1.0, pal.border), StrokeKind::Outside);
             }
+            Content::Page { texture, pages, .. } => {
+                let pages = *pages;
+                let wanted = preview.page();
+                if pages > 1 {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        if icon_button(ui, pal, Glyph::Back, wanted > 0, "Previous page (Left)") {
+                            asks.push(PreviewAsk::Turn(wanted.saturating_sub(1), false));
+                        }
+                        if icon_button(ui, pal, Glyph::Forward, wanted + 1 < pages, "Next page (Right)") {
+                            asks.push(PreviewAsk::Turn(wanted + 1, false));
+                        }
+                        ui.add_space(6.0);
+                        ui.colored_label(pal.dim, "Page");
+                        ui.add_space(4.0);
+                        // The box follows the page on screen unless a number is being typed into it.
+                        if !ui.memory(|m| m.has_focus(preview_page_id())) {
+                            preview.page_text = (wanted + 1).to_string();
+                        }
+                        let field = TextEdit::singleline(&mut preview.page_text).id(preview_page_id()).desired_width(40.0).horizontal_align(Align::Center);
+                        let resp = ui.add(field).on_hover_text("Type a page number and press Enter");
+                        if resp.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)) {
+                            if let Ok(number) = preview.page_text.trim().parse::<usize>() {
+                                asks.push(PreviewAsk::Turn(number.clamp(1, pages) - 1, false));
+                            }
+                        }
+                        ui.add_space(4.0);
+                        ui.colored_label(pal.dim, format!("of {}", fsx::fmt_count(pages as u64)));
+                    });
+                }
+                preview_find(ui, pal, preview, "Find in this document", &mut asks);
+                if !preview.find.applied().is_empty() {
+                    let found = preview.find.page_hits.len();
+                    let note = match preview.find.note() {
+                        FindNote::Reading(so_far) => format!("Reading the text…  {} pages so far", fsx::fmt_count(so_far as u64)),
+                        FindNote::Unreadable => "The text of this file cannot be read.".to_string(),
+                        FindNote::NoText => "These pages hold no text to search (a scan?).".to_string(),
+                        FindNote::NotFound => "Not found.".to_string(),
+                        FindNote::Found => match preview.find.page_hits.iter().position(|(page, _)| *page == wanted) {
+                            Some(at) => format!("Page {} of the {} that have it", at + 1, fsx::fmt_count(found as u64)),
+                            None => format!("On {} page{}  ·  Enter goes to the next", fsx::fmt_count(found as u64), if found == 1 { "" } else { "s" }),
+                        },
+                    };
+                    ui.colored_label(pal.dim, note);
+                    if let Some((excerpt, count)) = preview.find.excerpt(wanted) {
+                        let times = if count > 1 { format!("{count}× on this page:  ") } else { String::new() };
+                        ui.add(egui::Label::new(egui::RichText::new(format!("{times}{excerpt}")).size(12.0).color(pal.text)).wrap());
+                    }
+                }
+
+                // The page as wide as the pane; a tall one scrolls.
+                let room = (ui.available_height() - 150.0).max(160.0);
+                let size = texture.size_vec2();
+                // The scroll bar lies over the page's margin: if it took room of its own,
+                // the page would change size whenever the bar comes or goes.
+                ui.spacing_mut().scroll.floating = true;
+                ui.spacing_mut().scroll.floating_allocated_width = 0.0;
+                let mut area = ScrollArea::vertical().id_salt("preview-page").max_height(room).auto_shrink([false, true]);
+                if let Some(to) = preview.scroll_to.take() {
+                    area = area.vertical_scroll_offset(to);
+                }
+                let out = area.show(ui, |ui| {
+                    let shown = size * (ui.available_width() / size.x.max(1.0));
+                    let (slot, _) = ui.allocate_exact_size(shown, Sense::hover());
+                    ui.painter().image(texture.id(), slot, Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)), Color32::WHITE);
+                    ui.painter().rect_stroke(slot, 0.0, Stroke::new(1.0, pal.border), StrokeKind::Inside);
+                });
+                // The wheel scrolls the page, and at its end goes on to the next one.
+                let wheel = ui.input(|i| i.raw_scroll_delta.y);
+                if wheel != 0.0 && ui.rect_contains_pointer(out.inner_rect) {
+                    let lowest = (out.content_size.y - out.inner_rect.height()).max(0.0);
+                    if wheel < 0.0 && preview.page_scroll >= lowest - 1.0 && wanted + 1 < pages {
+                        asks.push(PreviewAsk::Turn(wanted + 1, false));
+                    } else if wheel > 0.0 && preview.page_scroll <= 1.0 && wanted > 0 {
+                        asks.push(PreviewAsk::Turn(wanted - 1, true));
+                    }
+                }
+                preview.page_scroll = out.state.offset.y;
+            }
             Content::Text { text, truncated } => {
+                preview_find(ui, pal, preview, "Find in this file", &mut asks);
+                let hits = &preview.find.text_hits;
+                if !preview.find.applied().is_empty() {
+                    let note = if hits.is_empty() { "Not found.".to_string() } else { format!("{} of {}", preview.find.current + 1, fsx::fmt_count(hits.len() as u64)) };
+                    ui.colored_label(pal.dim, note);
+                }
+                let room = (ui.available_height() - 170.0).max(120.0);
+                let reveal = std::mem::take(&mut preview.find.reveal);
                 Frame::new().fill(pal.field).stroke(Stroke::new(1.0, pal.border)).corner_radius(6.0).inner_margin(Margin::same(8)).show(ui, |ui| {
-                    ScrollArea::vertical().id_salt("preview-text").max_height(tall).auto_shrink([false, true]).show(ui, |ui| {
-                        ui.add(egui::Label::new(egui::RichText::new(text).monospace().size(12.0).color(pal.text)).wrap());
+                    ScrollArea::vertical().id_salt("preview-text").max_height(room).auto_shrink([false, true]).show(ui, |ui| {
+                        // The text with every match marked, and the current one marked stronger.
+                        let plain = egui::TextFormat { font_id: FontId::monospace(12.0), color: pal.text, ..Default::default() };
+                        let mut job = LayoutJob::default();
+                        job.wrap.max_width = ui.available_width();
+                        let mut at = 0;
+                        for (index, hit) in hits.iter().enumerate() {
+                            job.append(&text[at..hit.start], 0.0, plain.clone());
+                            let current = index == preview.find.current;
+                            let marked = egui::TextFormat {
+                                background: if current { pal.accent } else { pal.sel },
+                                color: if current { Color32::WHITE } else { pal.text },
+                                ..plain.clone()
+                            };
+                            job.append(&text[hit.clone()], 0.0, marked);
+                            at = hit.end;
+                        }
+                        job.append(&text[at..], 0.0, plain);
+                        let galley = ui.painter().layout_job(job);
+                        let (slot, _) = ui.allocate_exact_size(galley.size(), Sense::hover());
+                        if reveal {
+                            if let Some(hit) = hits.get(preview.find.current) {
+                                let cursor = CCursor::new(text[..hit.start].chars().count());
+                                let spot = galley.pos_from_cursor(cursor).translate(slot.min.to_vec2());
+                                ui.scroll_to_rect(spot.expand2(vec2(0.0, 40.0)), Some(Align::Center));
+                            }
+                        }
+                        ui.painter().galley(slot.min, galley, pal.text);
                     });
                 });
                 if *truncated {
-                    ui.colored_label(pal.faint.lerp_to_gamma(pal.dim, 0.5), "Showing the beginning of the file.");
+                    ui.colored_label(dimmer, "Showing the beginning of the file; the search covers that part.");
                 }
             }
             other => {
@@ -2142,6 +2311,15 @@ fn preview_pane(app: &mut App, ui: &mut Ui, pal: &Pal) {
             }
         });
     });
+
+    app.preview.content = content;
+    for ask in asks {
+        match ask {
+            PreviewAsk::Turn(page, from_below) => app.preview.turn_to(page, from_below, &ctx),
+            PreviewAsk::FindChanged => app.preview.find_changed(&ctx),
+            PreviewAsk::FindStep(forward) => app.preview.find_step(forward, &ctx),
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

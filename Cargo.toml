@@ -22,6 +22,7 @@ flate2 = "1.1.11"
 # Reading .7z archives, in pure Rust (no C compiler needed). LZMA and LZMA2
 # are built in; bzip2 and ppmd are the other two methods 7-Zip itself offers.
 sevenz-rust2 = { version = "0.20", default-features = false, features = ["bzip2", "ppmd"] }
+pdf-extract = "0.12.1"
 
 [dev-dependencies]
 # The tests build a small .7z to unpack; the app itself only reads them.

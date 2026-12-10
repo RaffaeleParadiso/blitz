@@ -464,6 +464,14 @@ pub fn network_id() -> Id {
 pub fn pin_field_id() -> Id {
     Id::new("blitz-pin-folder")
 }
+/// The search box of the preview pane.
+pub fn preview_find_id() -> Id {
+    Id::new("blitz-preview-find")
+}
+/// The "go to page" box of the preview pane.
+pub fn preview_page_id() -> Id {
+    Id::new("blitz-preview-page")
+}
 pub fn rename_id() -> Id {
     Id::new("blitz-rename")
 }
@@ -471,7 +479,7 @@ pub fn rename_id() -> Id {
 /// The ids of every text field in the app. Keyboard focus is only ever left
 /// on one of these; anything else is driven by shortcuts.
 pub fn is_text_id(id: Id) -> bool {
-    id == address_id() || id == search_id() || id == rename_id() || id == start_folder_id() || id == network_id() || id == pin_field_id() || (0..3).any(|f| id == bulk_id(f))
+    id == address_id() || id == search_id() || id == rename_id() || id == start_folder_id() || id == network_id() || id == pin_field_id() || id == preview_find_id() || id == preview_page_id() || (0..3).any(|f| id == bulk_id(f))
 }
 
 /// Applies the look-and-feel settings: theme, accent colour, interface size, date style.
@@ -1057,6 +1065,17 @@ impl App {
                         Key::ArrowLeft if grid => tab.move_focus(cur.map_or(0, |f| f.saturating_sub(1)), shift, ctrl),
                         Key::PageDown => tab.move_focus(cur.map_or(0, |f| f + page), shift, ctrl),
                         Key::PageUp => tab.move_focus(cur.map_or(0, |f| f.saturating_sub(page)), shift, ctrl),
+                        // The details list has no use for left and right: with a
+                        // document in the preview pane they turn its pages.
+                        Key::ArrowRight | Key::ArrowLeft
+                            if self.settings.view == ViewMode::Details
+                                && self.settings.preview
+                                && matches!(self.preview.content, crate::preview::Content::Page { .. }) =>
+                        {
+                            let page = self.preview.page();
+                            let to = if *key == Key::ArrowRight { page + 1 } else { page.saturating_sub(1) };
+                            self.preview.turn_to(to, false, ctx);
+                        }
                         Key::Home => tab.move_focus(0, shift, ctrl),
                         Key::End => tab.move_focus(n.saturating_sub(1), shift, ctrl),
                         Key::Space if ctrl => {

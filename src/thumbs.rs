@@ -244,6 +244,11 @@ pub fn decode_at(path: &Path, max: u32) -> Option<ColorImage> {
     if supported(ext) { decode_image(path, max) } else { system::thumbnail(path, max) }
 }
 
+/// One page of a PDF (counted from 0) as a picture, with the number of pages
+/// when the engine that drew it knows. `None` if this system cannot draw PDFs.
+pub fn pdf_page(path: &Path, page: usize, max: u32) -> Option<(ColorImage, Option<usize>)> {
+    system::pdf_page(path, page, max)
+}
 
 /// Prepares a thread of ours for the calls above.
 pub fn init_thread() {
@@ -310,11 +315,12 @@ mod system {
         // No thumbnail provider for PDFs is installed on most machines, but
         // Windows ships a PDF engine: render the first page with it.
         let is_pdf = path.extension().is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
-        if is_pdf { pdf_first_page(path, max) } else { None }
+        if is_pdf { pdf_page(path, 0, max).map(|(image, _)| image) } else { None }
     }
 
-    /// Renders page one of a PDF with the system's own PDF engine.
-    fn pdf_first_page(path: &Path, max: u32) -> Option<ColorImage> {
+    /// Renders one page of a PDF with the system's own PDF engine. A page past
+    /// the end gives the last one.
+    pub fn pdf_page(path: &Path, page: usize, max: u32) -> Option<(ColorImage, Option<usize>)> {
         use windows::Data::Pdf::{PdfDocument, PdfPageRenderOptions};
         use windows::Storage::StorageFile;
         use windows::Storage::Streams::{DataReader, InMemoryRandomAccessStream};
@@ -324,14 +330,15 @@ mod system {
         let path = path.to_path_buf();
         // These calls block until done, which they may only do on a
         // multithreaded-apartment thread; the thumbnail workers are not one.
-        let render = move || -> Option<Vec<u8>> {
+        let render = move || -> Option<(Vec<u8>, usize)> {
             // SAFETY: plain per-thread COM initialisation on a thread of our own.
             unsafe {
                 let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
             }
             let file = StorageFile::GetFileFromPathAsync(&HSTRING::from(path.as_os_str())).ok()?.join().ok()?;
             let document = PdfDocument::LoadFromFileAsync(&file).ok()?.join().ok()?;
-            let page = document.GetPage(0).ok()?;
+            let count = document.PageCount().ok()?.max(1);
+            let page = document.GetPage((page as u32).min(count - 1)).ok()?;
             let size = page.Size().ok()?;
             let scale = max as f32 / size.Width.max(size.Height).max(1.0);
             let options = PdfPageRenderOptions::new().ok()?;
@@ -344,11 +351,11 @@ mod system {
             reader.LoadAsync(len).ok()?.join().ok()?;
             let mut bytes = vec![0u8; len as usize];
             reader.ReadBytes(&mut bytes).ok()?;
-            Some(bytes)
+            Some((bytes, count as usize))
         };
-        let bytes = std::thread::spawn(render).join().ok()??;
+        let (bytes, count) = std::thread::spawn(render).join().ok()??;
         let image = image::load_from_memory(&bytes).ok()?;
-        Some(to_color_image(shrink(image, max)))
+        Some((to_color_image(shrink(image, max)), Some(count)))
     }
 
     fn shell_image(path: &Path, max: u32, icon_only: bool) -> Option<ColorImage> {
@@ -467,14 +474,23 @@ mod system {
         None
     }
 
+    /// Renders one page of a PDF with `pdftoppm`, which does not say how many
+    /// pages there are. A page past the end gives nothing.
+    pub fn pdf_page(path: &Path, page: usize, max: u32) -> Option<(ColorImage, Option<usize>)> {
+        let number = (page + 1).to_string();
+        let mut cmd = Command::new(tool("pdftoppm")?);
+        cmd.args(["-png", "-f", &number, "-l", &number, "-scale-to", &max.to_string()]).arg(path);
+        let image = image::load_from_memory(&capture(cmd)?).ok()?;
+        Some((to_color_image(shrink(image, max)), None))
+    }
+
     pub fn thumbnail(path: &Path, max: u32) -> Option<ColorImage> {
         let side = max.to_string();
         let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("");
-        let bytes = if ext.eq_ignore_ascii_case("pdf") {
-            let mut cmd = Command::new(tool("pdftoppm")?);
-            cmd.args(["-png", "-f", "1", "-l", "1", "-scale-to", &side]).arg(path);
-            capture(cmd)?
-        } else {
+        if ext.eq_ignore_ascii_case("pdf") {
+            return pdf_page(path, 0, max).map(|(image, _)| image);
+        }
+        let bytes = {
             let ffmpeg = tool("ffmpeg")?;
             // A frame a moment in (the very first one is often black); for
             // short clips and audio files, whatever picture comes first.
