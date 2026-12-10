@@ -41,10 +41,11 @@ pub enum Command {
     SwitchPane,
     CopyToOtherPane,
     MoveToOtherPane,
+    Terminal,
 }
 
 impl Command {
-    pub const ALL: [Command; 31] = [
+    pub const ALL: [Command; 32] = [
         Command::Open,
         Command::Back,
         Command::Forward,
@@ -65,6 +66,7 @@ impl Command {
         Command::Undo,
         Command::Redo,
         Command::Properties,
+        Command::Terminal,
         Command::Preview,
         Command::ViewDetails,
         Command::ViewIcons,
@@ -112,6 +114,7 @@ impl Command {
             Command::SwitchPane => "switch_pane",
             Command::CopyToOtherPane => "copy_to_other_pane",
             Command::MoveToOtherPane => "move_to_other_pane",
+            Command::Terminal => "terminal",
         }
     }
 
@@ -149,6 +152,7 @@ impl Command {
             Command::SwitchPane => "Switch to the other pane",
             Command::CopyToOtherPane => "Copy to the other pane",
             Command::MoveToOtherPane => "Move to the other pane",
+            Command::Terminal => "Open a terminal in this folder",
         }
     }
 
@@ -207,6 +211,7 @@ impl Command {
             Command::SwitchPane => "Tab",
             Command::CopyToOtherPane => "F6",
             Command::MoveToOtherPane => "Shift+F6",
+            Command::Terminal => "Ctrl+Shift+T",
         }
     }
 }

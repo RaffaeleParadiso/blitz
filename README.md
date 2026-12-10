@@ -34,7 +34,7 @@ Measure the lister on your own machine with `blitz --bench <folder>`.
 
 ## Features
 
-Tabs, back / forward / up with history, breadcrumb address bar (click to type a path), sidebar with known folders, drives and WSL distros (or, inside WSL, the Windows drives), sortable and resizable columns, natural name ordering, multi-selection (click, Ctrl, Shift, drag a box, keyboard), type-to-jump, live filter, recursive search on all cores, copy / cut / paste that interoperates with the system clipboard, rename, new folder / file, delete to the recycle bin or permanently, properties with folder sizes, hidden-file toggle, open terminal here, automatic refresh when the folder changes, light and dark themes following the system.
+Tabs, back / forward / up with history, breadcrumb address bar (click to type a path), sidebar with known folders, drives and WSL distros (or, inside WSL, the Windows drives), sortable and resizable columns, natural name ordering, multi-selection (click, Ctrl, Shift, drag a box, keyboard), type-to-jump, live filter, recursive search on all cores, copy / cut / paste that interoperates with the system clipboard, rename, new folder / file, delete to the recycle bin or permanently, properties with folder sizes, hidden-file toggle, open terminal here (Ctrl+Shift+T, or "Open in terminal" on a folder's right-click menu), automatic refresh when the folder changes, light and dark themes following the system.
 
 - **Two views.** Details, or icons with thumbnails. Ctrl + mouse wheel resizes the icons and slides between the two.
 - **Thumbnails.** Images (PNG, JPEG, GIF, BMP, WebP, ICO, TIFF) are decoded by Blitz itself. On Windows, videos, album art and documents use whatever the system can preview, and PDFs are rendered with the built-in PDF engine. On Linux, videos and album art need `ffmpeg` and PDFs need `pdftoppm` (poppler-utils); without them those files show an icon.
@@ -140,6 +140,7 @@ These are the defaults; all but the clipboard keys can be changed in the setting
 | Ctrl + mouse wheel | Resize icons |
 | Ctrl+H | Show hidden items |
 | Alt+Enter | Properties |
+| Ctrl+Shift+T | Open a terminal in the current folder |
 | F5 | Refresh |
 | Middle-click a folder | Open in a new tab |
 | Space, Alt+P | Show or hide the preview pane |

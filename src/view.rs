@@ -1396,6 +1396,7 @@ fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Actio
         if let Some(vi) = single {
             if tab.entry(vi).is_dir() {
                 item(ui, "Open in new tab", "Middle-click", true, Action::NewTabAt(tab.entry_path(vi)));
+                item(ui, "Open in terminal", "", true, Action::Terminal(Some(tab.entry_path(vi))));
                 let folder = tab.entry_path(vi);
                 let label = if info.pinned.contains(&folder) { "Unpin from sidebar" } else { "Pin to sidebar" };
                 item(ui, label, "", true, Action::TogglePin(folder));
@@ -1455,7 +1456,7 @@ fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Actio
         item(ui, if info.folder_sizes { "Hide folder sizes here" } else { "Show folder sizes here" }, "Ctrl+Shift+S", here, Action::FolderSizesHere);
         item(ui, "Refresh", "F5", true, Action::Refresh);
         ui.separator();
-        item(ui, "Open terminal here", "", in_folder, Action::Terminal);
+        item(ui, "Open terminal here", "Ctrl+Shift+T", in_folder, Action::Terminal(None));
         item(ui, "Copy folder path", "", in_folder, Action::CopyPath);
         item(ui, "Properties", "Alt+Enter", in_folder, Action::Properties);
         ui.separator();

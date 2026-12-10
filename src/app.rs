@@ -123,7 +123,8 @@ pub enum Action {
     SelectAll,
     Properties,
     CopyPath,
-    Terminal,
+    /// Open a terminal in this folder, or in the folder being shown.
+    Terminal(Option<PathBuf>),
     ToggleHidden,
     EditAddress,
     FocusSearch,
@@ -1200,6 +1201,7 @@ impl App {
             Command::SwitchPane => Action::SwitchPane,
             Command::CopyToOtherPane => Action::ToOtherPane { moving: false },
             Command::MoveToOtherPane => Action::ToOtherPane { moving: true },
+            Command::Terminal => Action::Terminal(None),
         });
     }
 
@@ -1279,7 +1281,7 @@ impl App {
                 self.say(READ_ONLY_ARCHIVE);
                 return;
             }
-            if matches!(action, Action::Properties | Action::Terminal | Action::OpenWith(_) | Action::OpenFolderWith(..)) {
+            if matches!(action, Action::Properties | Action::Terminal(_) | Action::OpenWith(_) | Action::OpenFolderWith(..)) {
                 self.say("Not available inside an archive: extract the items first");
                 return;
             }
@@ -1415,8 +1417,13 @@ impl App {
                 ctx.copy_text(text.join("\n"));
                 self.say("Path copied");
             }
-            Action::Terminal => {
-                let dir = self.tab().path.clone();
+            Action::Terminal(folder) => {
+                let dir = folder.unwrap_or_else(|| self.tab().path.clone());
+                // "This PC" is a list of drives, not a place a terminal can start in.
+                if dir.as_os_str().is_empty() {
+                    self.say("Go into a drive or folder first to open a terminal there");
+                    return;
+                }
                 if let Err(e) = platform::open_terminal(&dir) {
                     self.complain(e);
                 }
