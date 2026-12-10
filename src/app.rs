@@ -1952,9 +1952,18 @@ impl App {
             Action::SettingsChanged => self.settings_changed(ctx),
             Action::ReloadSettings => self.reload_settings(ctx),
             Action::ResetSettings => {
-                // Keep what is not a preference: pins, recents and where things were left.
+                // Keep what is not a preference: pins, recents, where things were
+                // left, the network places and the OneDrive that was set up.
                 let keep = self.settings.clone();
-                self.settings = Settings { pinned: keep.pinned, recent: keep.recent, last_folder: keep.last_folder, ..Settings::default() };
+                self.settings = Settings {
+                    pinned: keep.pinned,
+                    recent: keep.recent,
+                    last_folder: keep.last_folder,
+                    network: keep.network,
+                    onedrive_app: keep.onedrive_app,
+                    onedrive_account: keep.onedrive_account,
+                    ..Settings::default()
+                };
                 self.start_folder_text.clear();
                 self.settings_changed(ctx);
             }

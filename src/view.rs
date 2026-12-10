@@ -1815,9 +1815,6 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
                     if ui.button("Cancel").clicked() {
                         actions.push(Action::CloseDialog);
                     }
-                    if ui.button("OneDrive…").on_hover_text("Open your OneDrive as a place, on Windows and Linux alike").clicked() {
-                        actions.push(Action::OneDrive);
-                    }
                 });
             }
             Dialog::OneDrive { focus } => {
@@ -2284,6 +2281,21 @@ fn settings_screen(parts: SettingsParts<'_>, ui: &mut Ui, ctx: &Context, pal: &P
         });
         if ui.button("Restore the default shortcuts").clicked() {
             actions.push(Action::ResetShortcuts);
+        }
+
+        // Out of the way for everyone who does not use it: nothing else in
+        // Blitz brings OneDrive up until it has been set up here.
+        heading(ui, "OneDrive (optional)");
+        if s.onedrive_account.is_empty() {
+            ui.colored_label(pal.dim, "Not set up, and nothing in Blitz needs it. If you use OneDrive, it can be opened as a place in the sidebar, read straight from Microsoft's service, on Windows and Linux alike.");
+            if ui.button("Set up OneDrive…").clicked() {
+                actions.push(Action::OneDrive);
+            }
+        } else {
+            ui.label(format!("Signed in as {}. OneDrive is a place in the sidebar, under Network.", s.onedrive_account));
+            if ui.button("OneDrive account…").on_hover_text("Open OneDrive, or sign out on this computer").clicked() {
+                actions.push(Action::OneDrive);
+            }
         }
 
         heading(ui, "Settings file");
