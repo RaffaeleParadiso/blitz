@@ -214,6 +214,12 @@ pub struct Settings {
     pub recent: Vec<PathBuf>,
     /// Network places added by the user (shown in the sidebar).
     pub network: Vec<PathBuf>,
+    /// The application ID Blitz presents itself to Microsoft with, for
+    /// OneDrive. Not a secret: it only names the program.
+    pub onedrive_app: String,
+    /// Whose OneDrive is signed in to, by name; empty when nobody is. The
+    /// sign-in itself is never written here (see onedrive.rs).
+    pub onedrive_account: String,
 
     // ---- what the sidebar shows ----
     /// Sections of the sidebar that are switched off.
@@ -253,6 +259,8 @@ impl Default for Settings {
             pinned: Vec::new(),
             recent: Vec::new(),
             network: Vec::new(),
+            onedrive_app: String::new(),
+            onedrive_account: String::new(),
             side_sections_off: Vec::new(),
             side_removed: Vec::new(),
         }
@@ -402,6 +410,8 @@ impl Settings {
                 "sizes_on" | "sizes_off" if !value.is_empty() => s.set_sizes_in(std::path::Path::new(value), key.trim() == "sizes_on"),
                 "two_panes" => s.split = yes(value),
                 "network" if !value.is_empty() => s.network.push(PathBuf::from(value)),
+                "onedrive_app" => s.onedrive_app = value.to_string(),
+                "onedrive_account" => s.onedrive_account = value.to_string(),
                 "sidebar_hide_section" => {
                     if let Some(section) = SideSection::ALL.iter().copied().find(|section| section.id() == value) {
                         s.show_section(section, false);
@@ -513,6 +523,12 @@ impl Settings {
         }
         for p in &self.network {
             put("network", crate::platform::path_text(p));
+        }
+        if !self.onedrive_app.is_empty() {
+            put("onedrive_app", self.onedrive_app.clone());
+        }
+        if !self.onedrive_account.is_empty() {
+            put("onedrive_account", self.onedrive_account.clone());
         }
         for (folder, shown) in &self.folder_size_rules {
             put(if *shown { "sizes_on" } else { "sizes_off" }, folder.to_string_lossy().into_owned());
@@ -693,7 +709,9 @@ mod tests {
             last_folder: Some(PathBuf::from("/tmp/x y")),
             pinned: vec![PathBuf::from("/a b/c"), PathBuf::from("/d")],
             recent: vec![PathBuf::from("/r1")],
-            network: vec![PathBuf::from("//server/share"), PathBuf::from("sftp://me@box/srv/data").join("deeper")],
+            network: vec![PathBuf::from("//server/share"), PathBuf::from("sftp://me@box/srv/data").join("deeper"), crate::onedrive::root(), crate::onedrive::path_of("/Documents/Tax 2025")],
+            onedrive_app: "1a2b3c4d-0000-0000-0000-123456789abc".to_string(),
+            onedrive_account: "Test Person".to_string(),
             side_sections_off: vec![SideSection::Recent, SideSection::Extra],
             side_removed: vec![PathBuf::from("/home/me/Music"), PathBuf::new()],
         };

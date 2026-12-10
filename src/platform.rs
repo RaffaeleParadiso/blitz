@@ -244,7 +244,7 @@ pub fn parent_of(path: &Path) -> Option<PathBuf> {
         return None;
     }
     // The top folder of a server: above it is the list of drives, if any.
-    if crate::remote::locate(path).is_some_and(|(_, folder)| folder == "/") {
+    if crate::remote::locate(path).is_some_and(|(_, folder)| folder == "/") || crate::onedrive::is_root(path) {
         return cfg!(windows).then(PathBuf::new);
     }
     match path.parent() {
@@ -258,6 +258,9 @@ pub fn parent_of(path: &Path) -> Option<PathBuf> {
 pub fn display_name(path: &Path) -> String {
     if path.as_os_str().is_empty() {
         return ROOT_LABEL.to_string();
+    }
+    if crate::onedrive::is_root(path) {
+        return "OneDrive".to_string();
     }
     match path.file_name() {
         Some(n) => n.to_string_lossy().into_owned(),
@@ -276,6 +279,9 @@ pub fn path_text(path: &Path) -> String {
 
 /// The name a saved network place has in the sidebar.
 pub fn place_label(path: &Path) -> String {
+    if crate::onedrive::is(path) {
+        return if crate::onedrive::is_root(path) { "OneDrive (online)".to_string() } else { format!("{} on OneDrive", display_name(path)) };
+    }
     match crate::remote::locate(path) {
         Some((host, folder)) if folder == "/" => host.name,
         Some((host, _)) => format!("{} on {}", display_name(path), host.name),
@@ -332,6 +338,19 @@ pub fn normalize_input(text: &str) -> PathBuf {
         }
         PathBuf::from(t)
     }
+}
+
+/// Opens a web address in the user's browser.
+pub fn open_link(url: &str) -> Result<(), String> {
+    // Under WSL the browser is the one of Windows.
+    #[cfg(unix)]
+    if is_wsl() {
+        use std::process::{Command, Stdio};
+        if Command::new("rundll32.exe").args(["url.dll,FileProtocolHandler", url]).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn().is_ok() {
+            return Ok(());
+        }
+    }
+    open::that_detached(url).map_err(|e| e.to_string())
 }
 
 /// Opens a file with its default application.

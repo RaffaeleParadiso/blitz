@@ -124,8 +124,21 @@ pub fn locate(path: &Path) -> Option<(Host, String)> {
     Some((host, folder))
 }
 
+/// Whether `path` is somewhere other than this computer's own folders: on
+/// a server, or on OneDrive (see `onedrive.rs`), which is worked with
+/// through the same jobs.
 pub fn is_remote(path: &Path) -> bool {
-    matches!(path.components().next(), Some(Component::Normal(first)) if first.eq_ignore_ascii_case(SCHEME))
+    matches!(path.components().next(), Some(Component::Normal(first)) if first.eq_ignore_ascii_case(SCHEME)) || crate::onedrive::is(path)
+}
+
+/// Whether both paths are on the same server, or both on OneDrive: only
+/// there can something be moved rather than copied.
+pub fn same_place(a: &Path, b: &Path) -> bool {
+    match (locate(a), locate(b)) {
+        (Some((one, _)), Some((other, _))) => one == other,
+        (None, None) => crate::onedrive::is(a) && crate::onedrive::is(b),
+        _ => false,
+    }
 }
 
 /// The path that stands for `folder` on `host`.
@@ -139,6 +152,9 @@ pub fn path_of(host: &Host, folder: &str) -> PathBuf {
 
 /// A remote path the way it is written: `sftp://user@host/folder`.
 pub fn show(path: &Path) -> Option<String> {
+    if crate::onedrive::is(path) {
+        return crate::onedrive::show(path);
+    }
     let (host, folder) = locate(path)?;
     Some(format!("sftp://{}{folder}", host.authority()))
 }
@@ -154,6 +170,9 @@ pub enum Typed {
 /// Reads an address typed by the user. `None` if it is not an sftp address
 /// at all, an error text if it is one that cannot be used.
 pub fn typed(text: &str) -> Option<Result<Typed, String>> {
+    if let Some(place) = crate::onedrive::typed(text) {
+        return Some(place.map(Typed::Folder));
+    }
     let text = text.trim().trim_matches('"').trim();
     let rest = match text.get(..7) {
         Some(start) if start.eq_ignore_ascii_case("sftp://") => &text[7..],
@@ -1068,6 +1087,7 @@ pub fn open_item(path: PathBuf, notes: Sender<String>) {
         };
         let outcome = match fetch() {
             Ok(file) => crate::platform::open_path(&file),
+            Err(e) if crate::onedrive::is(&path) => Err(format!("Could not fetch it from OneDrive: {e}")),
             Err(e) => Err(format!("Could not fetch it from the server: {e}")),
         };
         if let Err(why) = outcome {
@@ -1101,6 +1121,7 @@ impl Job {
                 (true, false) => "Downloading",
                 _ => "Copying",
             },
+            Job::Delete { paths } if paths.first().is_some_and(|p| crate::onedrive::is(p)) => "Deleting from OneDrive",
             Job::Delete { .. } => "Deleting from the server",
             Job::Rename { .. } => "Renaming",
             Job::NewFolder { .. } => "Creating a folder",
@@ -1125,11 +1146,13 @@ pub struct Outcome {
     pub failures: u64,
 }
 
-/// A file or folder on this computer or on a server.
+/// A file or folder on this computer, on a server or on OneDrive.
 #[derive(Clone)]
 enum Loc {
     Disk(PathBuf),
     Server(Arc<Conn>, Host, String),
+    /// On OneDrive, by its path there.
+    Cloud(String),
 }
 
 struct Meta {
@@ -1143,6 +1166,9 @@ struct Meta {
 
 impl Loc {
     fn of(path: &Path) -> io::Result<Loc> {
+        if crate::onedrive::is(path) {
+            return crate::onedrive::locate(path).map(Loc::Cloud).ok_or_else(|| io::Error::other("That is not a usable OneDrive address."));
+        }
         match locate(path) {
             Some((host, folder)) => Ok(Loc::Server(connect(&host)?, host, folder)),
             None if is_remote(path) => Err(io::Error::other("That is not a usable sftp address.")),
@@ -1154,13 +1180,14 @@ impl Loc {
         match self {
             Loc::Disk(path) => Loc::Disk(path.join(name)),
             Loc::Server(conn, host, path) => Loc::Server(conn.clone(), host.clone(), join(path, name)),
+            Loc::Cloud(path) => Loc::Cloud(join(path, name)),
         }
     }
 
     fn name(&self) -> String {
         match self {
             Loc::Disk(path) => path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default(),
-            Loc::Server(_, _, path) => path.rsplit('/').next().unwrap_or_default().to_string(),
+            Loc::Server(_, _, path) | Loc::Cloud(path) => path.rsplit('/').next().unwrap_or_default().to_string(),
         }
     }
 
@@ -1169,11 +1196,35 @@ impl Loc {
         match self {
             Loc::Disk(path) => path.display().to_string(),
             Loc::Server(_, host, path) => format!("sftp://{}{path}", host.authority()),
+            Loc::Cloud(path) => format!("onedrive:/{path}"),
         }
     }
 
     fn same_server(&self, other: &Loc) -> bool {
-        matches!((self, other), (Loc::Server(a, ..), Loc::Server(b, ..)) if Arc::ptr_eq(a, b))
+        match (self, other) {
+            (Loc::Server(a, ..), Loc::Server(b, ..)) => Arc::ptr_eq(a, b),
+            (Loc::Cloud(_), Loc::Cloud(_)) => true,
+            _ => false,
+        }
+    }
+
+    /// Where it is on its server or on OneDrive, and whether names there
+    /// differ by capitals. `None` on this computer.
+    fn far_path(&self) -> Option<(&str, bool)> {
+        match self {
+            Loc::Disk(_) => None,
+            Loc::Server(_, _, path) => Some((path, true)),
+            Loc::Cloud(path) => Some((path, false)),
+        }
+    }
+
+    /// Gives it the place and name of `to`, on the same server or on OneDrive.
+    fn rename_to(&self, to: &Loc) -> io::Result<()> {
+        match (self, to) {
+            (Loc::Server(conn, _, old), Loc::Server(_, _, new)) if self.same_server(to) => conn.rename(old, new),
+            (Loc::Cloud(old), Loc::Cloud(new)) => crate::onedrive::rename(old, new),
+            _ => Err(io::Error::other("it can only be renamed or moved where it is")),
+        }
     }
 
     /// What it is. A link answers for itself unless `follow` is set.
@@ -1191,6 +1242,10 @@ impl Loc {
             Loc::Server(conn, _, path) => {
                 let attrs = conn.stat(path, follow)?;
                 Ok(Meta { dir: attrs.is_dir(), link: attrs.is_link(), size: attrs.size.unwrap_or(0), modified: attrs.modified.map(i64::from), mode: attrs.mode })
+            }
+            Loc::Cloud(path) => {
+                let item = crate::onedrive::item(path)?;
+                Ok(Meta { dir: item.dir, link: false, size: item.size, modified: item.modified, mode: None })
             }
         }
     }
@@ -1212,6 +1267,11 @@ impl Loc {
                 conn.read_dir(path, cancel, &mut |batch| names.extend(batch.into_iter().map(|(name, _)| name)))?;
                 Ok(names)
             }
+            Loc::Cloud(path) => {
+                let mut names = Vec::new();
+                crate::onedrive::children(path, cancel, &mut |batch| names.extend(batch.into_iter().map(|item| item.name)))?;
+                Ok(names)
+            }
         }
     }
 
@@ -1220,6 +1280,7 @@ impl Loc {
             Loc::Disk(path) => std::fs::create_dir(path),
             // Whatever the original allows, its owner must be able to fill the copy.
             Loc::Server(conn, _, path) => conn.make_dir(path, mode.unwrap_or(0o755) | 0o700),
+            Loc::Cloud(path) => crate::onedrive::make_dir(path),
         }
     }
 
@@ -1227,6 +1288,7 @@ impl Loc {
         match self {
             Loc::Disk(path) => std::fs::remove_file(path),
             Loc::Server(conn, _, path) => conn.remove_file(path),
+            Loc::Cloud(path) => crate::onedrive::delete(path),
         }
     }
 
@@ -1234,6 +1296,16 @@ impl Loc {
         match self {
             Loc::Disk(path) => std::fs::remove_dir(path),
             Loc::Server(conn, _, path) => conn.remove_dir(path),
+            Loc::Cloud(path) => crate::onedrive::delete(path),
+        }
+    }
+
+    /// Takes away what a copy that did not finish left behind. On OneDrive
+    /// that is nothing: a file appears there only once it is complete, so
+    /// whatever has that name now was not made by this copy.
+    fn take_back(&self) {
+        if !matches!(self, Loc::Cloud(_)) {
+            let _ = self.remove_file();
         }
     }
 }
@@ -1241,6 +1313,7 @@ impl Loc {
 enum Reader<'a> {
     Disk(std::fs::File),
     Server(RemoteReader<'a>),
+    Cloud(crate::onedrive::Download),
 }
 
 impl Reader<'_> {
@@ -1253,6 +1326,7 @@ impl Reader<'_> {
                 Ok(data)
             }
             Reader::Server(reader) => reader.next(),
+            Reader::Cloud(download) => download.next(),
         }
     }
 }
@@ -1260,6 +1334,7 @@ impl Reader<'_> {
 enum Writer<'a> {
     Disk(std::fs::File),
     Server(RemoteWriter<'a>),
+    Cloud(crate::onedrive::Upload),
 }
 
 impl Writer<'_> {
@@ -1267,6 +1342,7 @@ impl Writer<'_> {
         match self {
             Writer::Disk(file) => file.write_all(data),
             Writer::Server(writer) => writer.write(data),
+            Writer::Cloud(upload) => upload.write(data),
         }
     }
 
@@ -1280,6 +1356,7 @@ impl Writer<'_> {
                 Ok(())
             }
             Writer::Server(writer) => writer.finish(modified),
+            Writer::Cloud(upload) => upload.finish(modified),
         }
     }
 }
@@ -1292,11 +1369,12 @@ impl Loc {
                 let handle = Handle::open(conn, OPEN, Out::new().text(path).u32(OPEN_READ).attrs(None, None))?;
                 Reader::Server(RemoteReader { handle, ahead: 0, size, asked: VecDeque::new(), ended: false })
             }
+            Loc::Cloud(path) => Reader::Cloud(crate::onedrive::download(path)?),
         })
     }
 
-    /// A new file to write to; fails if the name is taken.
-    fn writer(&self, mode: Option<u32>) -> io::Result<Writer<'_>> {
+    /// A new file to write `size` bytes to; fails if the name is taken.
+    fn writer(&self, mode: Option<u32>, size: u64) -> io::Result<Writer<'_>> {
         Ok(match self {
             Loc::Disk(path) => {
                 let mut options = std::fs::OpenOptions::new();
@@ -1314,6 +1392,7 @@ impl Loc {
                 let handle = Handle::open(conn, OPEN, Out::new().text(path).u32(OPEN_NEW).attrs(Some(access), None))?;
                 Writer::Server(RemoteWriter { handle, offset: 0, sent: VecDeque::new() })
             }
+            Loc::Cloud(path) => Writer::Cloud(crate::onedrive::upload(path, size)?),
         })
     }
 }
@@ -1382,12 +1461,9 @@ impl Run<'_> {
             }
             Job::Rename { from, to } => {
                 let (from, to) = (Loc::of(&from)?, Loc::of(&to)?);
-                match (&from, &to) {
-                    (Loc::Server(conn, _, old), Loc::Server(_, _, new)) if from.same_server(&to) => match conn.rename(old, new) {
-                        Ok(()) => self.out.created.push(to.name()),
-                        Err(e) => self.fail(&from, e),
-                    },
-                    _ => self.fail(&from, "it can only be renamed where it is"),
+                match from.rename_to(&to) {
+                    Ok(()) => self.out.created.push(to.name()),
+                    Err(e) => self.fail(&from, e),
                 }
                 self.tick();
             }
@@ -1405,23 +1481,24 @@ impl Run<'_> {
 
     /// Puts one selected item into the folder `dest`, under a free name.
     fn place(&mut self, source: &Loc, dest: &Loc, moving: bool) {
-        if let (Loc::Server(_, _, from), Loc::Server(_, _, into)) = (source, dest) {
-            if source.same_server(dest) && (into == from || into.starts_with(&format!("{from}/"))) {
+        if let (Some((from, exact)), Some((into, _)), true) = (source.far_path(), dest.far_path(), source.same_server(dest)) {
+            let (from, into) = if exact { (from.to_string(), into.to_string()) } else { (from.to_lowercase(), into.to_lowercase()) };
+            if into == from || into.starts_with(&format!("{from}/")) {
                 self.fail(source, "a folder cannot go into itself");
                 return;
             }
         }
         let name = source.name();
         if moving {
-            let (Loc::Server(conn, _, from), true) = (source, source.same_server(dest)) else {
+            if !source.same_server(dest) {
                 self.fail(source, "it can only be moved within one server");
                 return;
-            };
+            }
             if dest.child(&name).shown() == source.shown() {
                 return; // already there
             }
             let moved = free_name(dest, &name).and_then(|free| {
-                conn.rename(from, &join(into_folder(dest), &free))?;
+                source.rename_to(&dest.child(&free))?;
                 Ok(free)
             });
             match moved {
@@ -1446,6 +1523,8 @@ impl Run<'_> {
             return 0;
         }
         match item.meta(false) {
+            // OneDrive knows how much a folder holds; nothing has to be walked.
+            Ok(meta) if matches!(item, Loc::Cloud(_)) => meta.size,
             Ok(meta) if meta.dir && !meta.link => item.list(&self.p.cancel).unwrap_or_default().iter().map(|name| self.measure(&item.child(name))).sum(),
             Ok(meta) if !meta.link => meta.size,
             _ => 0,
@@ -1491,7 +1570,7 @@ impl Run<'_> {
     /// way, what was written is removed again.
     fn copy_file(&mut self, from: &Loc, to: &Loc, meta: &Meta) -> io::Result<()> {
         let mut reader = from.reader(meta.size)?;
-        let mut writer = to.writer(meta.mode)?;
+        let mut writer = to.writer(meta.mode, meta.size)?;
         let mut pump = || -> io::Result<bool> {
             loop {
                 while self.p.paused.load(Ordering::Relaxed) && !self.cancelled() {
@@ -1515,7 +1594,7 @@ impl Run<'_> {
             Ok(true) => writer.finish(meta.modified),
             Ok(false) => {
                 drop(writer);
-                let _ = to.remove_file();
+                to.take_back();
                 return Ok(());
             }
             Err(e) => {
@@ -1524,7 +1603,7 @@ impl Run<'_> {
             }
         };
         if result.is_err() {
-            let _ = to.remove_file();
+            to.take_back();
         }
         result
     }
@@ -1537,8 +1616,9 @@ impl Run<'_> {
             Ok(meta) => meta,
             Err(e) => return self.fail(item, e),
         };
-        // A link is removed itself; what it leads to is never touched.
-        if !meta.dir || meta.link {
+        // A link is removed itself; what it leads to is never touched. On
+        // OneDrive a folder goes to its recycle bin in one piece.
+        if !meta.dir || meta.link || matches!(item, Loc::Cloud(_)) {
             if let Err(e) = item.remove_file() {
                 self.fail(item, e);
             }
@@ -1577,14 +1657,6 @@ fn free_name(folder: &Loc, name: &str) -> io::Result<String> {
         }
     }
     Err(io::Error::other("no free name was found"))
-}
-
-/// The folder a server location names.
-fn into_folder(folder: &Loc) -> &str {
-    match folder {
-        Loc::Server(_, _, path) => path,
-        Loc::Disk(_) => "",
-    }
 }
 
 /// Whether a file by this name can be made on this computer. Windows gives

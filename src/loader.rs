@@ -46,6 +46,12 @@ pub fn list(path: PathBuf, ctx: Context) -> Load {
                 #[cfg(windows)]
                 let _ = tx.send(Msg::Chunk(crate::platform::drive_entries()));
                 Ok(())
+            } else if let Some(folder) = crate::onedrive::locate(&path) {
+                // A folder on OneDrive: asked for from Microsoft's service.
+                crate::onedrive::list(&folder, &flag, &mut |batch| {
+                    let _ = tx.send(Msg::Chunk(batch));
+                    ctx.request_repaint();
+                })
             } else if crate::remote::is_remote(&path) {
                 // A folder on a server: asked for over SFTP.
                 match crate::remote::locate(&path) {

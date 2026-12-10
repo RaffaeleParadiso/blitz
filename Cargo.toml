@@ -25,9 +25,19 @@ flate2 = "1.1.11"
 # offers, and aes256 opens archives that ask for a password.
 sevenz-rust2 = { version = "0.20", default-features = false, features = ["bzip2", "ppmd", "compress", "aes256"] }
 pdf-extract = "0.12.1"
+# OneDrive (onedrive.rs): HTTPS to Microsoft's service, with the certificates
+# the system trusts, and the JSON it answers in. sha2, base64 and getrandom
+# are for the sign-in in the browser (a one-time secret and its fingerprint).
+ureq = { version = "3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+# The cryptography under HTTPS: the one rustls itself recommends.
+rustls = { version = "0.23", default-features = false, features = ["aws_lc_rs", "std", "tls12"] }
+serde_json = "1"
+sha2 = "0.10"
+base64 = "0.22"
+getrandom = "0.3"
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Registry", "Win32_UI_Shell", "Win32_UI_WindowsAndMessaging"] }
 # COM / shell / WinRT APIs: OS-level file drags, shell thumbnails, PDF rendering.
 windows = { version = "0.62", features = ["Data_Pdf", "Foundation", "Storage", "Storage_Streams", "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_System_Com", "Win32_System_Com_StructuredStorage", "Win32_System_Memory", "Win32_System_Ole", "Win32_UI_Shell", "Win32_UI_Shell_Common", "Win32_UI_WindowsAndMessaging"] }
 

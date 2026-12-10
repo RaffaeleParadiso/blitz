@@ -13,9 +13,13 @@
 //!            --key ctrl+shift+n  --type TEXT  --wait FRAMES  --shot FILE
 //!            --select N  --filter TEXT  --deep  --props  --rename  --hidden  --resize W,H
 //!            --do compress|extract|pin|preview|settings|search-inside|pause|resume|network|everywhere
+//!                 |onedrive|onedrive-sign-in
 //!     (--persist makes a scripted run load and save its own settings file)
 //!     (the environment variable BLITZ_BREAK_OPENGL makes OpenGL fail to start,
 //!      to try the other ways of drawing on a computer whose OpenGL is fine)
+//!     (the environment variable BLITZ_ONEDRIVE_STAND_IN names a stand-in for
+//!      Microsoft's service on this computer, http://127.0.0.1:PORT, which signs
+//!      anyone in; nothing is then read from or written to the saved sign-in)
 
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
@@ -33,6 +37,7 @@ mod index;
 mod instance;
 mod keys;
 mod loader;
+mod onedrive;
 mod ops;
 mod platform;
 mod preview;

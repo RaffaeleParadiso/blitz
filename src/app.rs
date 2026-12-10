@@ -173,6 +173,13 @@ pub enum Action {
     ResetShortcuts,
     AddNetwork,
     ConfirmNetwork,
+    /// Show the OneDrive dialog: signing in, or who is signed in.
+    OneDrive,
+    /// Start signing in to OneDrive in the browser.
+    OneDriveSignIn,
+    OneDriveSignOut,
+    /// Put the address of the sign-in page on the clipboard.
+    OneDriveCopyLink,
     /// The password typed for an archive: remember it and try again.
     ConfirmPassword,
     /// Give `ssh` the answer to what it asked.
@@ -276,6 +283,8 @@ pub enum Dialog {
     /// `ssh` cannot connect to a server without an answer: a password, or
     /// whether a server seen for the first time is to be trusted.
     Ask { question: crate::remote::Question, focus: bool },
+    /// Signing in to OneDrive, or who is signed in.
+    OneDrive { focus: bool },
 }
 
 /// The home folder of a server, looked up in the background for a tab.
@@ -455,6 +464,15 @@ pub struct App {
     pub network_text: String,
     /// What `ssh` asks before it can connect to a server.
     questions: Receiver<crate::remote::Question>,
+    /// Where the sign-in to OneDrive is kept for this profile (its name and
+    /// folder); no folder for a run that saves nothing.
+    onedrive_home: (&'static str, Option<PathBuf>),
+    /// The application ID typed in the OneDrive dialog.
+    pub onedrive_text: String,
+    /// A sign-in to OneDrive that is waiting for the browser.
+    pub signing_in: Option<crate::onedrive::SignIn>,
+    /// Why the last sign-in did not work.
+    pub onedrive_note: Option<String>,
     homes_tx: Sender<Home>,
     homes_rx: Receiver<Home>,
     /// What is typed in the password dialog. Emptied as soon as it has been used.
@@ -581,6 +599,7 @@ impl App {
         // The settings file; scripted runs get their own so they never touch the real one.
         let settings_path = Settings::file_path(opts.profile());
         let index_store = if persist { crate::settings::index_file(opts.profile()) } else { None };
+        let onedrive_home = (opts.profile(), settings_path.as_deref().filter(|_| persist).and_then(Path::parent).map(Path::to_path_buf));
         let prefs = match &settings_path {
             Some(path) if persist => Settings::load(path)
                 // Before there was a settings file, a few options lived in the window-state file.
@@ -588,6 +607,8 @@ impl App {
                 .unwrap_or_default(),
             _ => Settings::default(),
         };
+        // Before any tab is opened: one of them may start on OneDrive.
+        crate::onedrive::configure(&prefs.onedrive_app, onedrive_home.0, onedrive_home.1.clone());
         let saved_settings = prefs.to_text();
         let start_folder_text = match &prefs.start {
             settings::StartIn::Folder(p) => p.to_string_lossy().into_owned(),
@@ -653,6 +674,10 @@ impl App {
             transfers_dismissed: false,
             network_text: String::new(),
             questions: crate::remote::attach(ctx),
+            onedrive_home,
+            onedrive_text: String::new(),
+            signing_in: None,
+            onedrive_note: None,
             homes_tx,
             homes_rx,
             password_text: String::new(),
@@ -741,6 +766,7 @@ impl App {
                     _ => String::new(),
                 };
                 self.settings = fresh;
+                self.configure_onedrive();
                 self.settings_changed(ctx);
                 self.say("Settings reloaded from the file");
             }
@@ -883,6 +909,54 @@ impl App {
             match (crate::archive::wants_password(&note), self.opened_from_archive.clone()) {
                 (Some(wrong), Some((archive, inner))) if self.dialog.is_none() => self.ask_password(archive, wrong, Retry::Open(inner)),
                 _ => self.complain(note),
+            }
+        }
+
+        // A sign-in to OneDrive came back from the browser.
+        if let Some(outcome) = self.signing_in.as_ref().and_then(|waiting| waiting.done.try_recv().ok()) {
+            self.signing_in = None;
+            match outcome {
+                Ok(who) => {
+                    self.say(format!("Signed in to OneDrive as {who}"));
+                    self.settings.onedrive_account = who;
+                    let top = crate::onedrive::root();
+                    if !self.settings.network.contains(&top) {
+                        self.settings.network.push(top.clone());
+                    }
+                    self.save_settings();
+                    if matches!(self.dialog, Some(Dialog::OneDrive { .. })) {
+                        self.dialog = None;
+                    }
+                    // Tabs that were waiting for this show their folder now;
+                    // otherwise the tab on screen goes to the top of OneDrive.
+                    let hidden = self.settings.show_hidden;
+                    let mut shown = false;
+                    for tab in self.tabs.iter_mut().filter(|tab| crate::onedrive::is(&tab.path)) {
+                        shown = true;
+                        tab.refresh(ctx);
+                    }
+                    if !shown {
+                        self.address_edit = None;
+                        self.tabs[self.active].navigate(top, &mut self.cache, ctx, hidden);
+                    }
+                    ctx.send_viewport_cmd(ViewportCommand::Focus);
+                }
+                Err(why) => {
+                    self.onedrive_note = Some(why);
+                    if self.dialog.is_none() {
+                        self.dialog = Some(Dialog::OneDrive { focus: false });
+                    }
+                }
+            }
+        }
+        // Something needed OneDrive and nobody is signed in (any more).
+        if crate::onedrive::sign_in_wanted() && self.signing_in.is_none() {
+            if !self.settings.onedrive_account.is_empty() {
+                self.settings.onedrive_account.clear();
+                self.save_settings();
+            }
+            if self.dialog.is_none() {
+                self.open_onedrive_dialog();
             }
         }
 
@@ -1091,6 +1165,7 @@ impl App {
                     "Uploading" if !done.created.is_empty() => Some(format!("Uploaded {}", items(done.created.len() as u64))),
                     "Downloading" if !done.created.is_empty() => Some(format!("Downloaded {}", items(done.created.len() as u64))),
                     "Deleting from the server" if clean && !done.cancelled => Some(format!("Deleted {} from the server", items(n))),
+                    "Deleting from OneDrive" if clean && !done.cancelled => Some(format!("Moved {} to the recycle bin of OneDrive", items(n))),
                     "Deleting" if done.erased > 0 => Some(format!("Deleted {} for good (this drive has no undo)", items(done.erased))),
                     "Deleting" if n > 0 => Some(format!("Deleted {}  ·  Ctrl+Z can still undo this for {minutes} min", items(n))),
                     _ => None,
@@ -1489,7 +1564,7 @@ impl App {
                     | Action::DeepSearch(_)
             )
         {
-            self.say("Not available for a folder on a server: copy the items to this computer first");
+            self.say(if crate::onedrive::is(&self.tab().path) { "Not available for a folder on OneDrive: copy the items to this computer first" } else { "Not available for a folder on a server: copy the items to this computer first" });
             return;
         }
         match action {
@@ -1706,6 +1781,8 @@ impl App {
                             let _ = job.run.answer.send(None);
                         }
                     }
+                    // Closing the dialog gives up a sign-in that is waiting.
+                    Some(Dialog::OneDrive { .. }) => self.signing_in = None,
                     _ => {}
                 }
                 self.dialog = None;
@@ -1761,6 +1838,43 @@ impl App {
             Action::AddNetwork => {
                 self.network_text.clear();
                 self.dialog = Some(Dialog::AddNetwork { focus: true });
+            }
+            Action::OneDrive => self.open_onedrive_dialog(),
+            Action::OneDriveSignIn => {
+                let typed = self.onedrive_text.trim().to_string();
+                if crate::onedrive::app_id_ok(&typed) && typed != self.settings.onedrive_app {
+                    self.settings.onedrive_app = typed;
+                    self.save_settings();
+                }
+                self.configure_onedrive();
+                self.onedrive_note = None;
+                if crate::onedrive::has_app() {
+                    self.signing_in = Some(crate::onedrive::sign_in(ctx));
+                } else {
+                    self.onedrive_note = Some("That is not an application ID. It looks like 1a2b3c4d-0000-0000-0000-123456789abc.".to_string());
+                }
+            }
+            Action::OneDriveSignOut => {
+                crate::onedrive::sign_out();
+                self.signing_in = None;
+                self.settings.onedrive_account.clear();
+                let top = crate::onedrive::root();
+                self.settings.network.retain(|p| *p != top);
+                self.save_settings();
+                self.dialog = None;
+                // Tabs that showed OneDrive go home.
+                let hidden = self.settings.show_hidden;
+                for tab in self.tabs.iter_mut().filter(|tab| crate::onedrive::is(&tab.path)) {
+                    tab.navigate(platform::home_dir(), &mut self.cache, ctx, hidden);
+                }
+                self.say("Signed out of OneDrive on this computer");
+            }
+            Action::OneDriveCopyLink => {
+                let link = self.signing_in.as_ref().and_then(|waiting| waiting.link.lock().unwrap().clone());
+                if let Some(link) = link {
+                    ctx.copy_text(link);
+                    self.say("Address copied: paste it into a browser");
+                }
             }
             Action::ConfirmNetwork => {
                 self.dialog = None;
@@ -1973,6 +2087,17 @@ impl App {
         }
     }
 
+    fn open_onedrive_dialog(&mut self) {
+        self.onedrive_text = self.settings.onedrive_app.clone();
+        self.dialog = Some(Dialog::OneDrive { focus: true });
+    }
+
+    /// Tells the OneDrive code which application ID to use and where this
+    /// profile keeps its files.
+    fn configure_onedrive(&self) {
+        crate::onedrive::configure(&self.settings.onedrive_app, self.onedrive_home.0, self.onedrive_home.1.clone());
+    }
+
     /// Goes to a typed sftp address in the tab on screen. One without a
     /// folder means the home folder, which the server has to be asked for.
     /// With `keep`, the place is also added to the sidebar.
@@ -2018,11 +2143,11 @@ impl App {
             self.tabs[self.active].navigate(path, &mut self.cache, ctx, hidden);
         } else if self.tab().remote {
             if crate::remote::runs_when_opened(&name) {
-                self.say(format!("{name} is a program or script, which is not run straight from a server: copy it to this computer first"));
+                self.say(format!("{name} is a program or script, which is not run straight from {}: copy it to this computer first", if crate::onedrive::is(&path) { "OneDrive" } else { "a server" }));
                 return;
             }
             // A file on a server: fetched to a temporary place and opened from there.
-            self.say(format!("Fetching {name} from the server…"));
+            self.say(format!("Fetching {name} from {}…", if crate::onedrive::is(&path) { "OneDrive" } else { "the server" }));
             crate::remote::open_item(path, self.notes_tx.clone());
         } else if let Some((archive, folder)) = self.tab().archive.clone() {
             // A file inside an archive: unpacked to a temporary place and opened from there.
@@ -2214,15 +2339,15 @@ impl App {
             return;
         }
         // Everything picked in one go comes from one folder, so the first item tells.
-        let (from_server, to_server) = (crate::remote::locate(&sources[0]).map(|at| at.0), crate::remote::locate(&dest).map(|at| at.0));
-        if from_server.is_some() || to_server.is_some() || crate::remote::is_remote(&dest) {
+        if crate::remote::is_remote(&sources[0]) || crate::remote::is_remote(&dest) {
             let in_archive = |p: &Path| !crate::remote::is_remote(p) && crate::arcview::locate(p).is_some();
             if in_archive(&dest) || sources[0].parent().is_some_and(in_archive) {
                 self.say("Between a server and an archive, copy the items to a folder of this computer first");
                 return;
             }
-            // Items really move only within one server; anywhere else they are copied.
-            let within = from_server.is_some() && from_server == to_server;
+            // Items really move only within one server (or within OneDrive);
+            // anywhere else they are copied.
+            let within = crate::remote::same_place(&sources[0], &dest);
             self.run_op(OpKind::Remote(crate::remote::Job::Copy { sources, dest, moving: moving && within }), ctx);
             return;
         }
@@ -2534,6 +2659,8 @@ impl App {
                     "search-inside" => Some(Action::DeepSearch(true)),
                     "pause" | "resume" => self.ops.first().map(|job| Action::PauseOp(job.id())),
                     "network" => Some(Action::AddNetwork),
+                    "onedrive" => Some(Action::OneDrive),
+                    "onedrive-sign-in" => Some(Action::OneDriveSignIn),
                     "everywhere" => Some(Action::SearchEverywhere),
                     _ => None,
                 };

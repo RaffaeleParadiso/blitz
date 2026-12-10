@@ -359,8 +359,9 @@ fn crumbs(path: &Path) -> Vec<(String, PathBuf)> {
         out.push((platform::ROOT_LABEL.to_string(), PathBuf::new()));
     }
     let mut chain: Vec<&Path> = path.ancestors().filter(|a| !a.as_os_str().is_empty()).collect();
-    if crate::remote::is_remote(path) {
+    if crate::remote::is_remote(path) && !crate::onedrive::is(path) {
         // "sftp:" by itself is not a place; the trail starts at the server.
+        // OneDrive's own top is one, and starts its trail.
         chain.pop();
     }
     chain.reverse();
@@ -1479,7 +1480,7 @@ fn context_menu(ui: &mut Ui, tab: &Tab, info: &MenuInfo, actions: &mut Vec<Actio
             }
             ui.separator();
             item(ui, "Rename", "F2", single.is_some(), Action::Rename);
-            item(ui, "Delete from the server", "Del", true, Action::Delete { permanent: true });
+            item(ui, if crate::onedrive::is(&tab.path) { "Delete from OneDrive" } else { "Delete from the server" }, "Del", true, Action::Delete { permanent: true });
         } else {
             item(ui, "Paste", "Ctrl+V", info.can_paste, Action::Paste);
             item(ui, "New folder", "Ctrl+Shift+N", true, Action::NewFolder);
@@ -1658,7 +1659,11 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
                 } else {
                     format!("{} items", fsx::fmt_count(paths.len() as u64))
                 };
-                if paths.first().is_some_and(|p| crate::remote::is_remote(p)) {
+                if paths.first().is_some_and(|p| crate::onedrive::is(p)) {
+                    ui.heading("Delete from OneDrive?");
+                    ui.label(format!("{what} will go to the recycle bin of OneDrive, with everything inside."));
+                    ui.colored_label(pal.dim, "Blitz cannot undo this. On onedrive.com it can be brought back from the recycle bin for a while.");
+                } else if paths.first().is_some_and(|p| crate::remote::is_remote(p)) {
                     ui.heading("Delete from the server?");
                     ui.label(format!("{what} will be deleted on the server, with everything inside."));
                     ui.colored_label(pal.dim, "A server has no recycle bin: this cannot be undone.");
@@ -1810,7 +1815,83 @@ fn dialogs(app: &mut App, ctx: &Context, pal: &Pal, actions: &mut Vec<Action>) {
                     if ui.button("Cancel").clicked() {
                         actions.push(Action::CloseDialog);
                     }
+                    if ui.button("OneDrive…").on_hover_text("Open your OneDrive as a place, on Windows and Linux alike").clicked() {
+                        actions.push(Action::OneDrive);
+                    }
                 });
+            }
+            Dialog::OneDrive { focus } => {
+                ui.heading("OneDrive");
+                let account = app.settings.onedrive_account.as_str();
+                if app.signing_in.is_some() {
+                    ui.label("Waiting for you to sign in in the browser…");
+                    ui.colored_label(pal.dim, "Blitz never sees your password. Microsoft asks whether Blitz may read and change your files; that is all it is allowed to do.");
+                    ui.colored_label(pal.dim, crate::onedrive::store::described());
+                    let link = app.signing_in.as_ref().is_some_and(|waiting| waiting.link.lock().unwrap().is_some());
+                    button_row(ui, |ui| {
+                        if ui.button("Cancel").clicked() {
+                            actions.push(Action::CloseDialog);
+                        }
+                        if link && ui.button("Copy the sign-in address").on_hover_text("If no browser opened, paste this address into one on this computer").clicked() {
+                            actions.push(Action::OneDriveCopyLink);
+                        }
+                    });
+                    ctx.request_repaint_after(std::time::Duration::from_millis(300));
+                } else if !account.is_empty() {
+                    ui.label(format!("Signed in as {account}."));
+                    ui.colored_label(pal.dim, "Your OneDrive is a place in the sidebar. Nothing is synced: files are fetched when you open or copy them, and what you delete there goes to OneDrive's recycle bin.");
+                    ui.colored_label(pal.dim, crate::onedrive::store::described());
+                    button_row(ui, |ui| {
+                        let open = Button::new(egui::RichText::new("Open OneDrive").color(Color32::WHITE)).fill(pal.accent);
+                        if ui.add(open).clicked() || enter {
+                            actions.push(Action::CloseDialog);
+                            actions.push(Action::Navigate(crate::onedrive::root()));
+                        }
+                        if ui.button("Close").clicked() {
+                            actions.push(Action::CloseDialog);
+                        }
+                        if ui.button("Sign out").on_hover_text("Makes this computer forget the sign-in. Your files stay where they are.").clicked() {
+                            actions.push(Action::OneDriveSignOut);
+                        }
+                    });
+                } else {
+                    ui.label("Opens your OneDrive as a place in Blitz: browse it, open files, copy in both directions, rename and delete. Nothing is synced or kept on this computer.");
+                    let known = crate::onedrive::app_id_ok(app.onedrive_text.trim()) || (app.onedrive_text.trim().is_empty() && crate::onedrive::has_app());
+                    if !known {
+                        ui.add_space(4.0);
+                        ui.label("Microsoft wants to know which program is asking. Blitz has no application ID of its own yet, so it needs one you register (free, done once):");
+                        for step in [
+                            "1.  Sign in at entra.microsoft.com and go to Entra ID, App registrations, New registration.",
+                            "2.  Supported account types: “Any Entra ID Tenant + Personal Microsoft accounts”. Then Register.",
+                            "3.  Under Authentication, add the platform “Mobile and desktop applications” with the redirect URI  http://localhost",
+                            "4.  Copy the “Application (client) ID” from the Overview page into the field below.",
+                            "Registering needs an Azure account, which is free. The README has more on this.",
+                        ] {
+                            ui.colored_label(pal.dim, step);
+                        }
+                    }
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label("Application ID");
+                        let field = ui.add(TextEdit::singleline(&mut app.onedrive_text).desired_width(300.0).hint_text("00000000-0000-0000-0000-000000000000"));
+                        if std::mem::take(focus) && !known {
+                            field.request_focus();
+                        }
+                    });
+                    if let Some(note) = &app.onedrive_note {
+                        ui.colored_label(pal.error, note);
+                    }
+                    ui.colored_label(pal.dim, "Signing in happens in your browser, on Microsoft's own page. Blitz never sees your password.");
+                    button_row(ui, |ui| {
+                        let go = Button::new(egui::RichText::new("Sign in…").color(Color32::WHITE)).fill(pal.accent);
+                        if (ui.add_enabled(known, go).clicked() || (enter && known)) && known {
+                            actions.push(Action::OneDriveSignIn);
+                        }
+                        if ui.button("Cancel").clicked() {
+                            actions.push(Action::CloseDialog);
+                        }
+                    });
+                }
             }
             Dialog::Ask { question, focus } => {
                 let said = question.prompt.trim();

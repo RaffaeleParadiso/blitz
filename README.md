@@ -34,6 +34,7 @@ Main capabilities:
 - A preview pane for pictures, text and PDF documents, with page navigation and search inside the file.
 - Archives (zip, tar, 7z, rar) that open like folders, with passwords where the archive asks for one; zip archives can be changed in place.
 - Folders on other computers over SFTP, signed in to by the system's own `ssh`.
+- OneDrive opened as a place through Microsoft's service, on Windows and on Linux, without a sync program.
 - Every setting in one plain-text file, and an optional self-contained mode that keeps everything in one folder.
 
 ## Platform support
@@ -52,7 +53,7 @@ The interface is in English. No graphics card is needed: a computer without one,
 ### Requirements
 
 - A recent stable Rust toolchain (edition 2024).
-- Linux only: a C linker, for example `sudo apt install build-essential`.
+- A C compiler, for the cryptography under HTTPS (OneDrive). On Windows that is the Visual Studio build tools the Rust toolchain already asks for; on Linux, together with the linker, for example `sudo apt install build-essential`.
 
 Optional programs on Linux, used when present:
 
@@ -63,6 +64,7 @@ Optional programs on Linux, used when present:
 | `unrar` or `7z` | Reading rar archives |
 | `gio` | Mounting `smb://` network places |
 | `ssh` (openssh-client) | Folders on a server (`sftp://`) |
+| `secret-tool` (libsecret-tools) | Keeping the OneDrive sign-in in the desktop's keyring |
 
 On Windows, rar archives need WinRAR or 7-Zip, and `sftp://` folders need the OpenSSH Client, an optional feature of Windows that is usually installed already; everything else is built in or provided by the system.
 
@@ -96,7 +98,7 @@ blitz [FOLDER]
 
 | Option | Effect |
 | --- | --- |
-| `FOLDER` | Open this folder. Windows and WSL spellings are both accepted on either side (`C:\Users\me`, `/mnt/c/Users/me`). A folder on a server is given as `sftp://user@server/folder`. |
+| `FOLDER` | Open this folder. Windows and WSL spellings are both accepted on either side (`C:\Users\me`, `/mnt/c/Users/me`). A folder on a server is given as `sftp://user@server/folder`, one on OneDrive as `onedrive://folder`. |
 | `--dark`, `--light` | Force a theme instead of following the system. |
 | `--fresh` | Start with default settings and save nothing. |
 | `--at X,Y`, `--size W,H` | Window position and size, in points. |
@@ -179,7 +181,13 @@ Scanned documents hold pictures of pages rather than text and cannot be searched
   - **Nothing on a server can be undone**, so deleting always asks first. A link is deleted as a link; what it points to is never followed. Links inside a copied folder are left out and reported.
   - Programs and scripts are not run straight from a server: copy them to this computer first.
   - The `ssh` program found on the `PATH` is used; the environment variable `BLITZ_SSH` names another one.
-- Folders of OneDrive, Dropbox, Google Drive, iCloud Drive, Nextcloud, pCloud and MEGA are listed under Cloud when present. On Windows, online-only files carry a cloud badge and are never downloaded just to draw a thumbnail or a preview.
+- **OneDrive, on Windows and Linux alike.** "Add network place" has a OneDrive button, and `onedrive://` can be typed in the address bar. Your OneDrive then opens as a place of its own, read straight from Microsoft's service: it is browsed like a folder, files open with their usual programs, and files and folders are copied to and from it by paste, drag and drop or the other pane, renamed, moved within OneDrive, deleted, and new folders made. This is not a sync program: nothing is mirrored to this computer and nothing runs in the background. It is the way to reach OneDrive on Linux, where Microsoft offers no program of its own, and on Windows it works beside the synced OneDrive folder.
+  - **Signing in happens in your browser**, on Microsoft's own page; Blitz never sees the password. Microsoft asks whether Blitz may read and change your files, and that is all the permission it gets (`Files.ReadWrite`, plus staying signed in). Personal accounts and work or school accounts both work, as far as the organisation allows.
+  - **An application ID is needed once.** Microsoft wants to know which program is asking, and Blitz has no registration of its own yet. Until it has, register one yourself: sign in at entra.microsoft.com, go to Entra ID, App registrations, New registration; under Supported account types choose "Any Entra ID Tenant + Personal Microsoft accounts" and register; under Authentication add the platform "Mobile and desktop applications" with the redirect URI `http://localhost`; then copy the "Application (client) ID" from the Overview page into the OneDrive dialog. Microsoft asks for an Azure account with a directory to register in, which is free to create; the labels are Microsoft's and change from time to time. No permissions need to be added to the registration: Blitz asks for them when you sign in. Should Microsoft answer that the application has to present a secret, set "Allow public client flows" to Yes under Authentication. The ID is not a secret; it is kept in the settings file as `onedrive_app`.
+  - **The sign-in is never written to the settings file.** On Windows it is kept in a file beside the settings that Windows locks to your user account (DPAPI). On Linux it goes into the desktop's keyring through `secret-tool`; without a keyring it is kept in `~/.config/blitz/onedrive.key`, readable by you alone. "Sign out" in the OneDrive dialog makes this computer forget it. Access can also be taken back at any time in the Microsoft account, under the apps that were given access.
+  - **Nothing is overwritten.** A name that is taken gets a number, a file appears on OneDrive only once it has arrived completely, and a rename onto an existing name is refused. Large files are sent in pieces, and a connection that breaks is picked up where it stopped, in both directions. Dates are kept in both directions.
+  - **Deleting moves to OneDrive's own recycle bin**, always after a question. Blitz cannot undo it, but onedrive.com can restore from there for a while.
+- Folders of OneDrive, Dropbox, Google Drive, iCloud Drive, Nextcloud, pCloud and MEGA that a sync program keeps on this computer are listed under Cloud when present. On Windows, online-only files carry a cloud badge and are never downloaded just to draw a thumbnail or a preview.
 - **Sync status on Linux.** In a folder that Dropbox, Nextcloud, ownCloud or MEGA keeps in sync, every file and folder carries a small mark: green for up to date, blue while it is being sent or fetched, red when it could not be synced, grey when it is left out of syncing or syncing is paused, and a cloud for a Nextcloud or ownCloud file that is kept online only. With one item selected, the status bar says the same in words. The marks come from the sync program itself, which Blitz asks on the socket that program opens for file managers; it must be running, and the marks follow it within a few seconds. Nothing is asked when none of these programs is running, and only for the rows on screen.
 
 ### System integration
@@ -347,7 +355,8 @@ Blitz does not change which program opens folders; `packaging/windows/install.ps
 | `src/preview.rs`, `src/thumbs.rs` | Preview pane content and thumbnails |
 | `src/archive.rs`, `src/arcview.rs`, `src/zipedit.rs` | Reading, writing and changing archives, and browsing inside them |
 | `src/cloud.rs` | Sync status of cloud folders on Linux, asked from the Dropbox, Nextcloud, ownCloud and MEGA programs |
-| `src/remote.rs` | Folders on a server: the SFTP protocol over the system's `ssh`, and the copy and delete work there |
+| `src/remote.rs` | Folders on a server: the SFTP protocol over the system's `ssh`, and the copy and delete work there and on OneDrive |
+| `src/onedrive.rs` | OneDrive as a place: signing in through the browser, keeping the sign-in, and Microsoft Graph's file service |
 | `src/settings.rs`, `src/keys.rs` | Settings file and keyboard shortcuts |
 | `src/platform.rs`, `src/xdg.rs`, `src/xdnd.rs`, `src/instance.rs` | System integration, the Linux desktop's file types, icons and programs, X11 drag and drop, single-window behaviour |
 | `src/icons.rs`, `src/fonts.rs` | Vector icons and fonts |
@@ -360,7 +369,9 @@ Blitz does not change which program opens folders; `packaging/windows/install.ps
 cargo test --release
 ```
 
-The tests cover sorting, matching, search filters, path handling, the settings file, keyboard shortcuts, the undo history file, batch-rename patterns, archives (zip, tar, 7z and rar, including names that try to escape the target folder, passwords, and changing a zip in place), listings inside archives, the whole-computer index and its saved file, folder sizes, file types, programs and theme icons of a Linux desktop, text detection and text search for previews, reading the pages and text of a PDF, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, verification, the holding area, undo and redo), recycle-and-restore, the data handed to other applications during a drag, and the SFTP client against a small server that runs inside the tests (addresses, copies in both directions and within a server, short answers, names that try to leave the target folder, a lost connection, a cancelled copy), and the sync status of cloud folders against stand-ins for the Dropbox, Nextcloud and MEGA programs (the three ways of asking, names that try to slip a second request in, a program that stops answering, a folder no program syncs), and the order in which the ways of drawing the window are tried.
+The tests cover sorting, matching, search filters, path handling, the settings file, keyboard shortcuts, the undo history file, batch-rename patterns, archives (zip, tar, 7z and rar, including names that try to escape the target folder, passwords, and changing a zip in place), listings inside archives, the whole-computer index and its saved file, folder sizes, file types, programs and theme icons of a Linux desktop, text detection and text search for previews, reading the pages and text of a PDF, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, verification, the holding area, undo and redo), recycle-and-restore, the data handed to other applications during a drag, and the SFTP client against a small server that runs inside the tests (addresses, copies in both directions and within a server, short answers, names that try to leave the target folder, a lost connection, a cancelled copy), and the sync status of cloud folders against stand-ins for the Dropbox, Nextcloud and MEGA programs (the three ways of asking, names that try to slip a second request in, a program that stops answering, a folder no program syncs), the order in which the ways of drawing the window are tried, and OneDrive against a stand-in for Microsoft's service that is strict about its published rules (signing in through the browser with a one-time secret, listings that come in pages, sending in pieces of the required size, fetching through an address that must not be shown the sign-in, a download that breaks off, a piece that is refused, a busy service, a sign-in that has lapsed, names that are taken, an upload that is given up).
+
+For looking at OneDrive in the window without an account, the environment variable `BLITZ_ONEDRIVE_STAND_IN` names such a stand-in on this computer (`http://127.0.0.1:PORT`). Only an address of this computer is accepted, and with one set no saved sign-in is read or written.
 
 The interface can also be driven by script and checked from screenshots; the options are listed at the top of `src/main.rs`.
 
@@ -384,6 +395,7 @@ Known gaps:
 - Searching inside an archive only filters the folder on screen.
 - Drawing on the processor through Direct3D 12 is slow: about ten frames a second in a window of normal size on the development machine, against sixty with a graphics card. Mesa's OpenGL on the processor, on Linux, keeps up with a graphics card for this kind of window. The fallback has been tried by making OpenGL fail on purpose, not yet on a computer that really has no graphics driver.
 - Sync status on Linux covers Dropbox, Nextcloud, ownCloud and MEGA. Other ways of reaching a cloud (OneDrive clients, Insync, pCloud, rclone or desktop mounts) show no marks, and search results show none either. The three ways of asking were written from the published sources of those programs and are tested against stand-ins that answer the same way, not yet against the programs themselves.
+- OneDrive as a place has only been tried against a stand-in for Microsoft's service that follows its published rules, not yet against the service itself; the first real sign-in needs an application ID (see Network and cloud). One account at a time. Only the signed-in person's own drive is reached: no SharePoint libraries, and a folder someone else shared may refuse to open. A OneNote notebook shows as a file that cannot be fetched. A copy from one OneDrive folder to another passes through this computer (a move does not), and a folder with very many small files is slow, since each file is asked about separately. The limits of a server, in the next point, apply here too.
 - On a server (`sftp://`): no thumbnails, previews, folder sizes, search below the folder or properties; a folder does not refresh by itself when it changes there (F5 does); a copy is not verified after it is made; an archive on a server is fetched and opened by its usual program instead of opening like a folder; and what a program saves after a file was opened from a server stays in the temporary copy. On Windows, files there show the drawn icons, and names that Windows cannot hold (with a backslash, or reserved ones such as `NUL`) are left out of a listing or of a download.
 
 ## Contributing
