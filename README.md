@@ -1,10 +1,70 @@
 # Blitz
 
-A very fast file explorer for Windows and Linux / WSL2. One native binary, written in Rust with a GPU-rendered UI (egui).
+Blitz is a fast, native file explorer for Windows and Linux (including WSL2). It is a single program file written in Rust, with a GPU-rendered interface built on [egui](https://github.com/emilk/egui).
 
 ![Blitz](screenshot.png)
 
-## Build and run
+## Contents
+
+- [Overview](#overview)
+- [Platform support](#platform-support)
+- [Getting started](#getting-started)
+- [Features](#features)
+- [Keyboard shortcuts](#keyboard-shortcuts)
+- [Configuration](#configuration)
+- [Portable use and installation](#portable-use-and-installation)
+- [Performance](#performance)
+- [Platform notes](#platform-notes)
+- [Project layout](#project-layout)
+- [Testing](#testing)
+- [Limitations and roadmap](#limitations-and-roadmap)
+- [Contributing](#contributing)
+- [License](#license)
+
+## Overview
+
+Blitz is built around one rule: the interface never waits for the disk. Listing, searching, measuring and file operations run on worker threads and stream their results in, so the window stays responsive in folders with a million entries and on slow or remote file systems.
+
+Main capabilities:
+
+- Tabs, two panes, a breadcrumb address bar and a configurable sidebar.
+- Details view and icon view with thumbnails.
+- Copy, move, rename and delete with undo and redo, including a grace period for permanent deletes.
+- Search by name, by content, with filters, and across every fixed disk.
+- A preview pane for pictures, text and PDF documents, with page navigation and search inside the file.
+- Archives (zip, tar, 7z, rar) that open like folders.
+- Every setting in one plain-text file, and an optional self-contained mode that keeps everything in one folder.
+
+## Platform support
+
+| Platform | Status |
+| --- | --- |
+| Windows 10 and 11 | Supported |
+| Linux (X11, XWayland, native Wayland) | Supported |
+| WSL2 (through WSLg) | Supported |
+| macOS | Not supported |
+
+The interface is in English.
+
+## Getting started
+
+### Requirements
+
+- A recent stable Rust toolchain (edition 2024).
+- Linux only: a C linker, for example `sudo apt install build-essential`.
+
+Optional programs on Linux, used when present:
+
+| Program | Used for |
+| --- | --- |
+| `pdftoppm` (poppler-utils) | PDF thumbnails and previews |
+| `ffmpeg` | Video and album-art thumbnails |
+| `unrar` or `7z` | Reading rar archives |
+| `gio` | Mounting network places |
+
+On Windows, rar archives need WinRAR or 7-Zip; everything else is built in or provided by the system.
+
+### Build and run
 
 Windows (PowerShell):
 
@@ -12,64 +72,160 @@ Windows (PowerShell):
 cargo run --release
 ```
 
-Linux / WSL2 (needs a C linker, e.g. `sudo apt install build-essential`; under WSL2 it opens through WSLg):
+Linux and WSL2:
+
+```bash
+cargo run --release
+```
+
+When the source tree lives on a Windows drive and is built from WSL2, keep the build output on the Linux side:
 
 ```bash
 CARGO_TARGET_DIR=~/.cache/blitz-target cargo run --release
 ```
 
-Open a specific folder with `blitz <folder>`. Either spelling works on either side: `C:\Users\me` and `/mnt/c/Users/me`.
+The finished program is `target/release/blitz.exe` on Windows and `target/release/blitz` on Linux.
 
-## Why it is fast
+### Command line
 
-- **The UI thread never touches the disk.** Listing, searching, sizing and file operations run on workers and stream results in.
-- **Listing costs no extra system call per file on Windows** (`FindFirstFileExW`, basic info, large fetch). On Linux, `stat` calls are fanned out over all cores when the file system is slow, which makes `/mnt/c` about 7x faster than a plain loop.
-- **The list is virtualised and painted by hand.** Only the rows on screen are laid out, so a folder with a million files costs the same per frame as one with ten.
-- **Recently visited folders are kept in memory**, so Back and Up repaint instantly while a fresh listing loads behind them.
-- **Nothing runs when idle.** The window only repaints on input or when a worker has news.
-- Icons are a few vector triangles each: no icon font, no per-file shell lookups.
-- **Thumbnails are decoded on worker threads**, newest request first, so whatever just scrolled into view appears first and the list never waits for an image.
+```
+blitz [FOLDER]
+```
 
-Measure the lister on your own machine with `blitz --bench <folder>`.
+| Option | Effect |
+| --- | --- |
+| `FOLDER` | Open this folder. Windows and WSL spellings are both accepted on either side (`C:\Users\me`, `/mnt/c/Users/me`). |
+| `--dark`, `--light` | Force a theme instead of following the system. |
+| `--fresh` | Start with default settings and save nothing. |
+| `--at X,Y`, `--size W,H` | Window position and size, in points. |
+| `--wayland` | Linux: use a native Wayland window (see [Platform notes](#platform-notes)). |
+| `--bench FOLDER` | Time the directory lister on a folder and exit. |
 
 ## Features
 
-Tabs, back / forward / up with history, breadcrumb address bar (click to type a path), sidebar with known folders, drives and WSL distros (or, inside WSL, the Windows drives), sortable and resizable columns, natural name ordering, multi-selection (click, Ctrl, Shift, drag a box, keyboard), type-to-jump, live filter, recursive search on all cores, copy / cut / paste that interoperates with the system clipboard, rename, new folder / file, delete to the recycle bin or permanently, properties with folder sizes, hidden-file toggle, open terminal here (Ctrl+Shift+T, or "Open in terminal" on a folder's right-click menu), automatic refresh when the folder changes, light and dark themes following the system.
+### Navigation
 
-- **Two views.** Details, or icons with thumbnails. Ctrl + mouse wheel resizes the icons and slides between the two.
-- **Thumbnails.** Images (PNG, JPEG, GIF, BMP, WebP, ICO, TIFF) are decoded by Blitz itself. On Windows, videos, album art and documents use whatever the system can preview, and PDFs are rendered with the built-in PDF engine. On Linux, videos and album art need `ffmpeg` and PDFs need `pdftoppm` (poppler-utils); without them those files show an icon.
-- **Drag and drop.** Drag files by their icon or name onto a folder, a tab, a breadcrumb or a sidebar entry to move them (hold Ctrl to copy). Files dragged in from other applications are copied into the current folder. Dragging past the edge of the window continues as a normal system drag, so files can be dropped on the desktop, another file manager, an editor, a browser upload box and so on.
-- **Name clashes ask first.** When a copy, move or drop meets an existing name you choose: Replace (files are swapped, folders merged), Skip, Keep both (the new item gets a number), or Cancel. Duplicating inside one folder just makes "name - Copy".
-- **Undo and redo.** Ctrl+Z / Ctrl+Y cover rename, move, copy, new folder / file, delete to the recycle bin, and replace. The last 50 steps are remembered across restarts. Undo never overwrites: if something else has taken the old name, it stops and says so.
-- **Even "delete permanently" can be undone for a while.** Shift+Del skips the recycle bin, but the items (and any file you chose to replace) wait in a private holding folder for 10 minutes or until Blitz closes, whichever comes first; then they are erased. This only works for files on the same drive as your user profile. On other drives a permanent delete is immediate and final, and Blitz says so.
-- **Preview pane.** Space (or Alt+P) opens a side pane showing the selected file: a large picture for images, videos and PDFs, the beginning of a text file, or how many items a folder holds.
-- **Pinned and recent folders.** Right-click any folder and choose "Pin to sidebar"; the folders you visited last are listed under Recent.
-- **A sidebar you decide.** Right-click any sidebar entry to remove it (Music, a drive, a cloud folder, a recent folder...), and right-click the title of a section to hide the whole section. Pinned folders can be moved up and down. The Sidebar part of the settings switches sections on and off, adds a folder by its path, reorders the pinned ones and brings back whatever was removed.
-- **Real file icons and "Open with"** (Windows). Each file type shows its own system icon, and the right-click menu offers the system's "Open with" chooser. For a folder, "Open with" lists File Explorer and the programs that have added themselves to the folder menu of Windows (an editor, Git Bash, a terminal and so on); the list is read when Blitz starts. On Linux the drawn icons are used.
-- **Archives open like folders.** Double-click a zip, tar, tar.gz / tgz, 7z or rar file to look inside: open a file straight from it, copy items out (Ctrl+C then paste, drag onto a folder, or F6 to the other pane), or extract just the selection. Archives are read-only: nothing inside can be renamed, deleted or added. "Extract here" still unpacks a whole archive into a new folder and "Compress to zip" packs the selection; both can be undone. 7z is read by Blitz itself (LZMA, LZMA2, BZip2 and PPMd; no passwords). Rar needs a program that can read it: WinRAR or 7-Zip on Windows, `unrar` or `7z` on Linux.
-- **Rename many at once.** Select several items and press F2: type a pattern such as `Trip {n:3}` (`{name}` is the old name, `{n}` a running number), optionally with find and replace, and check the preview before applying. One Ctrl+Z undoes the whole batch.
-- **Search inside files.** In the search box, Enter searches subfolders by name and Ctrl+Enter searches the text inside files (binary files and files over 16 MB are skipped).
-- **Two panes.** F8 splits the window into two folders side by side. Tab switches between them, F6 copies the selection to the other pane and Shift+F6 moves it; dragging between the panes works too.
-- **Search filters.** Add filters to any search or filter text: `size:>10mb`, `size:<500kb`, `type:image` (also `video`, `audio`, `doc`, `archive`, `code`, `text`, `app`, `folder`, `file`), `ext:pdf` or `ext:jpg,png`, `modified:today` (also `yesterday`, `week`, `month`, `year`, `>2026-01-31`, `<2026-01-31`). Example: `report type:doc modified:month`.
-- **Search the whole computer.** Ctrl+Shift+F turns the search box into a search of every fixed disk by name, with results as you type. The first use reads all file names into memory (about 18 seconds for 4.7 million files on the machine it was developed on); after that a search takes a few milliseconds. The index lives only while Blitz runs, follows changes in the folders you have open, and is read again when it is more than ten minutes old or when you press F5. Network drives, removable drives and, inside WSL, the Windows drives are left out.
-- **Folder sizes and a size map.** Ctrl+Shift+S fills the Size column for the folders in the folder you are in, and that choice is remembered for that folder; press it again to switch it off there. Working out a size means reading every subfolder, so nothing is measured until you ask. An option in the settings switches sizes on everywhere instead, and a folder's own choice still wins. Ctrl+3 shows the current folder as a map of tiles sized by what takes the space; double-click a tile to go in.
-- **Transfer window.** Longer copies and moves show progress, speed and the time left, and can be paused, resumed or cancelled one by one.
-- **Name clashes, file by file.** The clash question lists every clashing name with the size and date of both copies, and each can get its own answer (replace, skip, keep both); the buttons decide for the rest.
-- **Network and cloud places.** "Add network place…" in the sidebar takes `\\server\share` or `smb://server/share` (on Linux the address is mounted through the desktop with `gio`, and `sftp://` addresses work the same way). There is no built-in SFTP client on Windows. Folders of OneDrive, Dropbox, Google Drive, iCloud Drive, Nextcloud, pCloud and MEGA are listed under Cloud when present; on Windows, files that are online-only carry a small cloud badge and are never downloaded just to draw a thumbnail.
-- **Your own shortcuts.** Every command's keys can be changed in the settings screen (Change, Add, Clear, or restore the defaults).
-- **One window.** Opening another folder while Blitz is running adds a tab to the existing window instead of starting a second one (can be switched off).
-- **Remembers how you left it.** Window size and position, sidebar width, view, icon size, column widths, sort order, pinned folders and the preview pane are restored on the next start.
+- Tabs; opening a folder while Blitz is running adds a tab to the existing window (can be switched off).
+- Back, forward and up with history; a breadcrumb address bar that turns into a path field on click.
+- Two panes side by side (F8). Tab switches pane, F6 copies the selection to the other pane and Shift+F6 moves it.
+- Type-to-jump, a live filter, natural name ordering, sortable and resizable columns.
+- Automatic refresh when the folder changes on disk.
+- Open a terminal in the current folder (Ctrl+Shift+T) or in any folder from its context menu.
 
-## Settings
+### Views
 
-Press Ctrl+, (or the gear button) for the settings screen: theme, accent colour, row height, interface size, date format, the start folder, folder sizes, hidden files, recycle-bin confirmation, how long a permanent delete stays undoable, the one-window behaviour, what the sidebar shows, and the keyboard shortcuts. Changes apply immediately.
+- **Details** and **icons with thumbnails**. Ctrl + mouse wheel resizes the icons and slides between the two views.
+- **Thumbnails.** PNG, JPEG, GIF, BMP, WebP, ICO and TIFF are decoded by Blitz. On Windows, videos, album art and documents use what the system can preview, and PDFs are rendered with the system PDF engine. On Linux, videos and album art need `ffmpeg` and PDFs need `pdftoppm`; without them those files show an icon.
+- **Size map** (Ctrl+3). The current folder as tiles sized by what takes the space; double-click a tile to go in.
+- **Folder sizes.** Ctrl+Shift+S fills the Size column for the folders in the current folder and remembers that choice per folder. A setting switches sizes on everywhere; a folder's own choice still wins.
+- Light and dark themes that follow the system, with a selectable accent colour.
 
-Everything is stored in one plain-text file that you can also edit by hand (then use "Reload from file" in the settings screen, or restart):
+### File operations
+
+- Copy, cut and paste that interoperate with the system clipboard; rename; new folder and new file; delete to the recycle bin or permanently; properties.
+- **Drag and drop.** Drag items onto a folder, a tab, a breadcrumb or a sidebar entry to move them (hold Ctrl to copy). Items dragged in from other applications are copied into the current folder, and a drag that leaves the window continues as a normal system drag.
+- **Name clashes ask first.** The dialog lists every clashing name with the size and date of both copies. Each can be replaced, skipped or kept beside the other, one by one or all at once.
+- **Undo and redo** (Ctrl+Z, Ctrl+Y) for rename, move, copy, new items, recycling and replacing. The last 50 steps survive a restart. Undo never overwrites: if the old name has been taken, it stops and says so.
+- **Permanent deletes can be undone for a while.** Items deleted with Shift+Del wait in a private holding folder for 10 minutes, or until Blitz closes, before they are erased. This applies to files on the same drive as the user profile; elsewhere a permanent delete is immediate, and Blitz says so.
+- **Rename many at once.** Select several items and press F2: a pattern such as `Trip {n:3}` (`{name}` is the old name, `{n}` a running number), optional find and replace, and a preview before applying. One undo reverts the whole batch.
+- **Transfer window.** Longer copies and moves show progress, speed and time left, and can be paused, resumed or cancelled individually.
+
+### Search
+
+- **Filter as you type** in the search box; Enter searches subfolders by name, on all cores.
+- **Search inside files** with Ctrl+Enter. Binary files and files over 16 MB are skipped.
+- **Filters** in any search: `size:>10mb`, `size:<500kb`, `type:image` (also `video`, `audio`, `doc`, `archive`, `code`, `text`, `app`, `folder`, `file`), `ext:pdf` or `ext:jpg,png`, `modified:today` (also `yesterday`, `week`, `month`, `year`, `>2026-01-31`, `<2026-01-31`). Example: `report type:doc modified:month`.
+- **Search the whole computer** with Ctrl+Shift+F: every fixed disk, by name, with results as you type. The first use reads all file names into memory; later searches take a few milliseconds. The index exists only while Blitz runs, follows changes in open folders, and is rebuilt when it is more than ten minutes old or on F5. Network drives, removable drives and, inside WSL, the Windows drives are left out.
+
+### Preview pane
+
+Space or Alt+P opens a pane beside the list that shows the selected file without opening it. The pane can be dragged as wide as the window allows and keeps the width it was given.
+
+- **Pictures and videos**: a large picture or frame.
+- **PDF documents**: one page at a time, as wide as the pane.
+  - Previous and next page with the arrow buttons, with Left and Right in the details view, or by scrolling past the end of a page.
+  - Jump to a page by typing its number in the page box.
+  - Search the text of the document. Blitz lists the pages that contain the text and shows an excerpt; Enter goes to the next of those pages and Shift+Enter to the previous one. The text is read in the background, so a search can start before a long document has been read to the end.
+- **Text files**: the beginning of the file (the first 48 KB), with search. Matches are highlighted, and Enter and Shift+Enter move between them.
+- **Folders**: how many items they hold.
+
+Scanned documents hold pictures of pages rather than text and cannot be searched; password-protected documents cannot be read.
+
+### Archives
+
+- Zip, tar, tar.gz / tgz, 7z and rar files open like folders: open a file straight from the archive, copy items out, or extract only the selection.
+- "Extract here" unpacks a whole archive into a new folder and "Compress to zip" packs the selection. Both can be undone.
+- Archives are read-only: nothing inside can be renamed, deleted or added.
+- 7z is read by Blitz itself (LZMA, LZMA2, BZip2 and PPMd, without passwords). Rar needs an external program, as listed under [Requirements](#requirements).
+
+### Sidebar
+
+- Known folders, drives, WSL distributions (or, inside WSL, the Windows drives), cloud folders, pinned folders, recent folders and network places.
+- Pin any folder from its context menu; pinned folders can be reordered.
+- Every entry can be removed and every section hidden from its context menu. The Sidebar part of the settings switches sections on and off, adds a folder by path and restores whatever was removed.
+
+### Network and cloud
+
+- "Add network place" accepts `\\server\share` or `smb://server/share`. On Linux the address is mounted through the desktop with `gio`, which also handles `sftp://` addresses.
+- Folders of OneDrive, Dropbox, Google Drive, iCloud Drive, Nextcloud, pCloud and MEGA are listed under Cloud when present. On Windows, online-only files carry a cloud badge and are never downloaded just to draw a thumbnail or a preview.
+
+### Windows integration
+
+- Each file type shows its own system icon.
+- "Open with" opens the system chooser for files. For folders it lists File Explorer and the programs registered in the Windows folder menu (an editor, a terminal and so on).
+
+### Session
+
+Window size and position, sidebar width, view, icon size, column widths, sort order, pinned folders and the preview pane are restored on the next start.
+
+## Keyboard shortcuts
+
+These are the defaults. All but the clipboard keys can be changed in the settings.
+
+| Keys | Action |
+| --- | --- |
+| Enter, double-click | Open |
+| Alt+Left, Backspace / Alt+Right / Alt+Up | Back / forward / up |
+| Ctrl+L, Alt+D, F4 | Edit the address |
+| Ctrl+F, Ctrl+E, F3 | Search box: typing filters, Enter searches subfolders, Esc clears |
+| Ctrl+Enter in the search box | Search inside files |
+| Ctrl+Shift+F | Search the whole computer |
+| Ctrl+T / Ctrl+W / Ctrl+Tab | New tab / close tab / next tab |
+| Middle-click a folder | Open in a new tab |
+| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste |
+| Ctrl+Shift+C | Copy path |
+| F2 | Rename |
+| Del / Shift+Del | Recycle / delete permanently |
+| Ctrl+Shift+N | New folder |
+| Ctrl+Z / Ctrl+Y, Ctrl+Shift+Z | Undo / redo the last file operation |
+| Ctrl+A | Select all |
+| Ctrl+1 / Ctrl+2 / Ctrl+3 | Details view / icon view / size map |
+| Ctrl + mouse wheel | Resize icons |
+| Ctrl+Shift+S | Folder sizes on or off for the current folder |
+| F8 / Tab | Two panes on or off / switch pane |
+| F6 / Shift+F6 | Copy / move the selection to the other pane |
+| Ctrl+H | Show hidden items |
+| Alt+Enter | Properties |
+| Ctrl+Shift+T | Open a terminal in the current folder |
+| F5 | Refresh |
+| Space, Alt+P | Show or hide the preview pane |
+| Left / Right (details view, PDF in the preview pane) | Previous / next page |
+| Enter / Shift+Enter in the preview search box | Next / previous match |
+| Ctrl+, | Settings |
+| R / S / K in the name-clash dialog | Replace / skip / keep both |
+
+## Configuration
+
+Ctrl+, or the gear button opens the settings screen: theme, accent colour, row height, interface size, date format, start folder, folder sizes, hidden files, recycle-bin confirmation, how long a permanent delete stays undoable, the one-window behaviour, the sidebar, and the keyboard shortcuts. Changes apply immediately.
+
+All settings are stored in one plain-text file, which can also be edited by hand. Use "Reload from file" in the settings screen, or restart, to apply manual edits.
 
 | System | Settings file |
 | --- | --- |
 | Windows | `%APPDATA%\blitz\settings.conf` |
 | Linux | `~/.config/blitz/settings.conf` |
+
+Example:
 
 ```
 theme = dark
@@ -94,84 +250,111 @@ sidebar_remove = C:\Users\me\Music
 key.new_tab = Ctrl+T, Ctrl+Shift+U
 ```
 
-Window geometry and the undo history are kept separately in `app.ron` under `%APPDATA%\blitz\data` (Windows) or `~/.local/share/blitz` (Linux). Nothing is stored in the program file itself. `blitz --fresh` starts with default settings and saves nothing.
+Window geometry and the undo history are kept separately in `app.ron`, under `%APPDATA%\blitz\data` on Windows and `~/.local/share/blitz` on Linux. Nothing is written into the program file.
 
-### Everything in one folder
+## Portable use and installation
 
-Put the program file in a folder of its own together with a file named `settings.conf` (an empty one will do) and Blitz keeps everything it saves in that folder instead of the places above:
+### Self-contained folder
+
+When a file named `settings.conf` (an empty one is enough) lies beside the program, Blitz keeps everything it saves in that folder instead of the locations above:
 
 ```
 Blitz\
   blitz.exe
-  settings.conf      your settings
-  data\app.ron       window size and position, undo history
+  settings.conf      settings
+  data\app.ron       window geometry and undo history
   data\held\         permanently deleted items while they can still be undone
 ```
 
-The folder can be moved or copied as a whole, to another disk or a USB stick. Without a `settings.conf` beside the program, the usual locations are used. Only short-lived working files (a file opened straight from an archive, for example) still go to the system's temporary folder.
+The folder can be moved or copied as a whole, to another disk or a USB stick. Only short-lived working files, such as a file opened straight from an archive, still go to the system's temporary folder.
 
-`packaging/portable/assemble.ps1` puts such a folder together, or updates one, without touching the settings in it: the Windows program, the Linux program in a `linux` subfolder with its own settings, the install scripts and a README for whoever receives the folder. See `packaging/README.md`.
+`packaging/portable/assemble.ps1` creates or updates such a folder without touching the settings in it. The result holds the Windows program, the Linux program in a `linux` subfolder with its own settings, the install scripts and a README for whoever receives the folder.
 
-## Installing
+### Installers
 
-`packaging/` holds per-user install and uninstall scripts for Windows (PowerShell, plus an Inno Setup script for a regular `setup.exe`) and Linux (shell script and menu entry); see `packaging/README.md`. They copy the one program file and add a menu entry, without administrator rights. There are no automatic updates.
+`packaging/` holds per-user install and uninstall scripts for Windows (PowerShell, and an Inno Setup script for a conventional `setup.exe`) and for Linux (a shell script and a desktop entry). They copy the program file and add a menu entry, and need no administrator rights. There are no automatic updates. See [packaging/README.md](packaging/README.md).
 
-## Linux notes
+## Performance
 
-Blitz runs as an X11 application whenever an X server is available (that includes XWayland on Wayland desktops, and WSLg), because that is the only way this kind of window can start a file drag to other applications. `blitz --wayland` gives a native Wayland window instead, without drag-out. Under WSLg, drags reach other Linux apps but not Windows apps.
+- **The interface thread never touches the disk.** Listing, searching, measuring and file operations run on workers and stream results in.
+- **Listing costs no extra system call per file on Windows** (`FindFirstFileExW` with basic information and large fetches). On Linux, `stat` calls are spread over all cores when the file system is slow, which makes `/mnt/c` about seven times faster than a plain loop.
+- **The list is virtualised and painted directly.** Only the rows on screen are laid out, so a folder with a million files costs the same per frame as one with ten.
+- **Recently visited folders are kept in memory**, so Back and Up repaint at once while a fresh listing loads behind them.
+- **Nothing runs when idle.** The window repaints only on input or when a worker has news.
+- **Icons are vector shapes**: no icon font and no per-file shell lookups in the list.
+- **Thumbnails and previews are decoded on worker threads**, newest request first, so whatever just scrolled into view appears first.
 
-## Keyboard
+`blitz --bench <folder>` measures the lister on your own machine.
 
-These are the defaults; all but the clipboard keys can be changed in the settings.
+## Platform notes
 
-| Keys | Action |
+### Linux
+
+Blitz runs as an X11 application whenever an X server is available, which includes XWayland on Wayland desktops and WSLg. X11 is what allows a file drag to continue into other applications. `blitz --wayland` gives a native Wayland window instead, without drag-out. Under WSLg, drags reach other Linux applications but not Windows applications.
+
+The drawn icons are used for all file types, and "Open with" is not available.
+
+### Windows
+
+There is no built-in SFTP client. Blitz does not change which program opens folders; `packaging/windows/install.ps1` offers that as an opt-in switch.
+
+## Project layout
+
+| Path | Contents |
 | --- | --- |
-| Enter / double-click | Open |
-| Alt+Left, Backspace / Alt+Right / Alt+Up | Back / forward / up |
-| Ctrl+L, Alt+D, F4 | Edit the address |
-| Ctrl+F, Ctrl+E, F3 | Search box: typing filters, Enter searches subfolders, Esc clears |
-| Ctrl+Shift+F | Search the whole computer |
-| Ctrl+T / Ctrl+W / Ctrl+Tab | New tab / close tab / next tab |
-| Ctrl+C / Ctrl+X / Ctrl+V | Copy / cut / paste |
-| Ctrl+Shift+C | Copy path |
-| F2 | Rename |
-| Del / Shift+Del | Recycle / delete permanently |
-| Ctrl+Shift+N | New folder |
-| Ctrl+Z / Ctrl+Y (or Ctrl+Shift+Z) | Undo / redo the last file operation |
-| Ctrl+A | Select all |
-| Ctrl+1 / Ctrl+2 / Ctrl+3 | Details view / icon view / size map |
-| Ctrl+Shift+S | Folder sizes on or off for the current folder (remembered per folder) |
-| F8 / Tab | Two panes on or off / switch pane |
-| F6 / Shift+F6 | Copy / move the selection to the other pane |
-| Ctrl + mouse wheel | Resize icons |
-| Ctrl+H | Show hidden items |
-| Alt+Enter | Properties |
-| Ctrl+Shift+T | Open a terminal in the current folder |
-| F5 | Refresh |
-| Middle-click a folder | Open in a new tab |
-| Space, Alt+P | Show or hide the preview pane |
-| Ctrl+, | Settings |
-| Ctrl+Enter in the search box | Search inside files |
-| R / S / K in the name-clash dialog | Replace / skip / keep both |
+| `src/main.rs` | Entry point, command line, scripted self-test options |
+| `src/app.rs` | Application state, actions and keyboard handling |
+| `src/view.rs` | Everything drawn on screen |
+| `src/tab.rs`, `src/loader.rs`, `src/fsx.rs` | Tabs, directory listing, entries and formatting |
+| `src/ops.rs`, `src/history.rs`, `src/rename.rs` | File operations, undo history, batch rename |
+| `src/index.rs`, `src/dirsize.rs` | Whole-computer index and folder sizes |
+| `src/preview.rs`, `src/thumbs.rs` | Preview pane content and thumbnails |
+| `src/archive.rs`, `src/arcview.rs` | Reading archives and browsing inside them |
+| `src/settings.rs`, `src/keys.rs` | Settings file and keyboard shortcuts |
+| `src/platform.rs`, `src/xdnd.rs`, `src/instance.rs` | System integration, X11 drag and drop, single-window behaviour |
+| `src/icons.rs`, `src/fonts.rs` | Vector icons and fonts |
+| `packaging/` | Installers, the portable folder script and the application icon |
+| `tools/xfake` | Test helper that performs a real mouse drag between two X11 windows |
 
-## Roadmap
+## Testing
 
-Everything from the earlier plan is in, except the parts listed here.
+```
+cargo test --release
+```
 
-Not built:
+The tests cover sorting, matching, search filters, path handling, the settings file, keyboard shortcuts, the undo history file, batch-rename patterns, archives (zip, tar, 7z and rar, including names that try to escape the target folder), listings inside archives, the whole-computer index, folder sizes, text detection and text search for previews, reading the pages and text of a PDF, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, the holding area, undo and redo), recycle-and-restore, and the data handed to other applications during a drag.
 
-- **Default folder handler.** `packaging/windows/install.ps1` offers it as an opt-in switch; Blitz itself does not change what opens folders.
-- **Real icons and "Open with" on Linux.**
-- **Changing archives in place**, password-protected archives, and creating anything but zip.
-- **A saved index.** The whole-computer index is rebuilt in memory on first use instead of being stored and kept current from the file system's change journal, so the first search after starting Blitz waits for the scan.
-- **A built-in SFTP client**, and sync status for cloud folders on Linux.
-- **Verify after copy**, and automatic updates.
-- **Translations.** The interface is English only.
+The interface can also be driven by script and checked from screenshots; the options are listed at the top of `src/main.rs`.
 
-Known gaps today: drag-out needs X11 on Linux (native Wayland support depends on the windowing library), documents other than PDF only get a thumbnail on Windows when a preview handler is installed, held deletes do not work across drives, a rar archive is unpacked as a whole each time something is taken out of it, and searching inside an archive only filters the folder on screen.
+## Limitations and roadmap
 
-## Tests
+Not implemented:
 
-`cargo test` covers sorting, matching, search filters, path handling, the settings file, keyboard shortcuts, the undo history file, bulk-rename patterns, archives (zip, tar, 7z, rar, including names that try to escape the target folder), listings inside archives, the whole-computer index, folder sizes, text detection for previews, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, the holding area, undo and redo), recycle-and-restore, and the data handed to other applications during a drag.
+- macOS support.
+- System file icons and "Open with" on Linux.
+- Changing archives in place, password-protected archives, and creating formats other than zip.
+- A saved whole-computer index. The index is rebuilt in memory on first use, so the first search after starting Blitz waits for the scan.
+- A built-in SFTP client, and sync status for cloud folders on Linux.
+- Verification after copy, and automatic updates.
+- Translations.
 
-The UI can be driven by script and checked from screenshots; see the options at the top of `src/main.rs`. `tools/xfake` is a small helper that performs a real mouse drag between two windows on an X server, used to test drag-out on Linux.
+Known gaps:
+
+- Dragging files out of the window needs X11 on Linux.
+- Documents other than PDF get a thumbnail on Windows only when a preview handler is installed.
+- A search in a PDF finds the pages that contain the text; the matches are not marked on the page itself.
+- Held permanent deletes do not work across drives.
+- A rar archive is unpacked as a whole each time something is taken out of it.
+- Searching inside an archive only filters the folder on screen.
+
+## Contributing
+
+The project is not yet open to outside contributions. When it is, the working rules are short:
+
+- Keep disk access off the interface thread.
+- Add or update tests for behaviour that can be tested without a window, and run `cargo test --release` before submitting.
+- Keep interface text in plain English.
+
+## License
+
+No license has been chosen yet. Until a license file is added to the repository, all rights are reserved.
