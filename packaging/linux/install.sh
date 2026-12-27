@@ -126,6 +126,8 @@ apps_dir=$prefix/share/applications
 icon_dir=$prefix/share/icons/hicolor/scalable/apps
 desktop_template=$script_dir/blitz.desktop
 icon_source=$script_dir/../blitz.svg
+# In a download everything lies in one folder, the icon next to this script.
+[ -f "$icon_source" ] || icon_source=$script_dir/blitz.svg
 
 if [ -z "$source_bin" ]; then
     # The repository's own build folder first, then the places the README

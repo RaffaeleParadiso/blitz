@@ -680,7 +680,16 @@ fn page(stream: &mut TcpStream, status: &str, title: &str, text: &str) -> io::Re
         "<!doctype html><html><head><meta charset=\"utf-8\"><title>Blitz</title></head><body style=\"font-family:system-ui,sans-serif;margin:15vh auto;max-width:28em;text-align:center\"><h2>{title}</h2><p>{text}</p></body></html>"
     );
     write!(stream, "HTTP/1.1 {status}\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n{body}", body.len())?;
-    stream.flush()
+    stream.flush()?;
+    // Closed politely: the sending side first, then whatever the browser still
+    // has to say is read away. A connection that is simply dropped can be cut
+    // off before the browser has the page.
+    let _ = stream.shutdown(std::net::Shutdown::Write);
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(300)));
+    let until = Instant::now() + Duration::from_secs(1);
+    let mut rest = [0u8; 1024];
+    while Instant::now() < until && matches!(stream.read(&mut rest), Ok(more) if more > 0) {}
+    Ok(())
 }
 
 /// Whose OneDrive is signed in to, by name.

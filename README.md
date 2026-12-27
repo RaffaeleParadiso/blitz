@@ -13,9 +13,11 @@
   <img alt="Platforms: Windows, Linux, WSL2" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20WSL2-2f6fed?style=flat-square">
   <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-d99a1e?style=flat-square">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-3fa66b?style=flat-square"></a>
+  <a href="https://github.com/RaffaeleParadiso/blitz/releases/latest"><img alt="Latest release" src="https://img.shields.io/github/v/release/RaffaeleParadiso/blitz?style=flat-square&color=8250df&label=release"></a>
 </p>
 
 <p align="center">
+  <a href="#download">Download</a> &nbsp;·&nbsp;
   <a href="#a-look-around">Screenshots</a> &nbsp;·&nbsp;
   <a href="#getting-started">Getting started</a> &nbsp;·&nbsp;
   <a href="#features">Features</a> &nbsp;·&nbsp;
@@ -119,9 +121,22 @@ The interface is in English. No graphics card is needed: a computer without one,
 
 ## Getting started
 
-There are no downloads yet: Blitz is built from source, which takes a few minutes and one command.
+### Download
+
+The [latest release](https://github.com/RaffaeleParadiso/blitz/releases/latest) has a package for each system. Each holds the program, an optional installer for the current user and a short README. Nothing has to be installed to start it.
+
+| System | Package | Start it |
+| --- | --- | --- |
+| Windows 10 and 11, 64-bit | `blitz-<version>-windows-x64.zip` | Unpack, then double-click `blitz.exe` |
+| Linux, 64-bit Intel / AMD | `blitz-<version>-linux-x64.tar.gz` | Unpack, then run `./blitz` |
+
+- The Windows program is not signed, so the first start may show "Windows protected your PC": choose "More info", then "Run anyway".
+- The Linux program needs glibc 2.39 or newer, which means Ubuntu 24.04, Debian 13, Fedora 40 or anything more recent. On an older system, build it from source.
+- `SHA256SUMS.txt` beside the packages holds their checksums, and each package carries the licences of the libraries built into the program.
 
 ### Requirements
+
+Building from source takes a few minutes and one command. It needs:
 
 - A recent stable Rust toolchain (edition 2024).
 - A C compiler, for the cryptography under HTTPS (OneDrive). On Windows that is the Visual Studio build tools the Rust toolchain already asks for; on Linux, together with the linker, for example `sudo apt install build-essential`.
