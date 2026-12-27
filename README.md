@@ -1,12 +1,97 @@
-# Blitz
+<p align="center">
+  <img src="packaging/blitz.svg" width="88" height="88" alt="Blitz logo: a folder with a lightning bolt">
+</p>
 
-Blitz is a fast, native file explorer for Windows and Linux (including WSL2). It is a single program file written in Rust, with a GPU-rendered interface built on [egui](https://github.com/emilk/egui).
+<h1 align="center">Blitz</h1>
 
-![Blitz](screenshot.png)
+<p align="center">
+  <strong>A fast, native file explorer for Windows and Linux.</strong><br>
+  One program file, written in Rust. The interface never waits for the disk.
+</p>
+
+<p align="center">
+  <img alt="Platforms: Windows, Linux, WSL2" src="https://img.shields.io/badge/platforms-Windows%20%7C%20Linux%20%7C%20WSL2-2f6fed?style=flat-square">
+  <img alt="Written in Rust" src="https://img.shields.io/badge/written%20in-Rust-d99a1e?style=flat-square">
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-3fa66b?style=flat-square"></a>
+</p>
+
+<p align="center">
+  <a href="#a-look-around">Screenshots</a> &nbsp;·&nbsp;
+  <a href="#getting-started">Getting started</a> &nbsp;·&nbsp;
+  <a href="#features">Features</a> &nbsp;·&nbsp;
+  <a href="#keyboard-shortcuts">Shortcuts</a> &nbsp;·&nbsp;
+  <a href="#configuration">Configuration</a> &nbsp;·&nbsp;
+  <a href="#limitations-and-roadmap">Roadmap</a>
+</p>
+
+<p align="center">
+  <img src="docs/screenshots/hero.png" width="920" alt="Blitz showing a folder of pictures as thumbnails, with three tabs and the preview pane open">
+</p>
+
+## Why Blitz
+
+Blitz is built around one rule: the interface never waits for the disk. Listing, searching, measuring and file operations run on worker threads and stream their results in, so the window stays responsive in folders with a million entries and on slow or remote file systems. The interface is built on [egui](https://github.com/emilk/egui) and drawn by the graphics card where there is one; a computer without one draws it on the processor.
+
+| | |
+| --- | --- |
+| **Fast at any size** | A folder with a million files costs the same per frame as one with ten. Nothing runs when the window is idle. |
+| **Tabs and two panes** | Tabs, a breadcrumb address bar, a configurable sidebar, and two panes side by side for copying and moving between folders. |
+| **Undo for file operations** | Copy, move, rename and delete with undo and redo, including a grace period for permanent deletes. |
+| **Search that keeps up** | By name, by content, with filters such as `type:image size:>10mb`, and across every fixed disk as you type. |
+| **Preview without opening** | Pictures, text and PDF documents in a pane beside the list, with page navigation and search inside the file. |
+| **Archives as folders** | Zip, tar, 7z and rar open like folders, with passwords where the archive asks for one; zip archives can be changed in place. |
+| **Servers and OneDrive** | Folders on other computers over SFTP, signed in to by the system's own `ssh`. Optionally, OneDrive as a place on Windows and on Linux, without a sync program. |
+| **Yours to carry** | Every setting in one plain-text file, and a self-contained mode that keeps everything in one folder. |
+
+## A look around
+
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/two-panes.png" alt="Two panes side by side, with three files selected in the left one">
+      <br><strong>Two panes.</strong> F8 splits the window; F6 copies the selection to the other side and Shift+F6 moves it.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/search.png" alt="Search results for type:image size:&gt;500kb, with the folder of each result">
+      <br><strong>Search with filters.</strong> Type, size, extension and date narrow a search through all subfolders, on all cores.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/pdf-preview.png" alt="The preview pane showing a page of a PDF document and the pages that contain a searched word">
+      <br><strong>Preview pane.</strong> A PDF page by page, with a search that lists the pages holding the text.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/size-map.png" alt="The size map: a folder drawn as tiles sized by what takes the space">
+      <br><strong>Size map.</strong> Ctrl+3 draws the folder as tiles sized by what takes the space.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/archive.png" alt="The inside of a zip archive, browsed like a folder">
+      <br><strong>Archives as folders.</strong> The address bar walks straight into a zip, tar, 7z or rar file.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/batch-rename.png" alt="The dialog for renaming sixteen files at once, with a preview of the new names">
+      <br><strong>Rename many at once.</strong> A pattern, optional find and replace, and a preview before anything changes.
+    </td>
+  </tr>
+  <tr>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/light-theme.png" alt="The light theme with a teal accent, previewing a source file">
+      <br><strong>Light and dark.</strong> The theme follows the system, with a selectable accent colour.
+    </td>
+    <td width="50%" valign="top">
+      <img src="docs/screenshots/linux.png" alt="Blitz on Linux, showing the same folder of pictures">
+      <br><strong>The same on Linux.</strong> Here under WSL2, with the Windows drives in the sidebar.
+    </td>
+  </tr>
+</table>
+
+The pictures in these screenshots are drawn by a script, and the files are made up.
 
 ## Contents
 
-- [Overview](#overview)
 - [Platform support](#platform-support)
 - [Getting started](#getting-started)
 - [Features](#features)
@@ -21,22 +106,6 @@ Blitz is a fast, native file explorer for Windows and Linux (including WSL2). It
 - [Contributing](#contributing)
 - [License](#license)
 
-## Overview
-
-Blitz is built around one rule: the interface never waits for the disk. Listing, searching, measuring and file operations run on worker threads and stream their results in, so the window stays responsive in folders with a million entries and on slow or remote file systems.
-
-Main capabilities:
-
-- Tabs, two panes, a breadcrumb address bar and a configurable sidebar.
-- Details view and icon view with thumbnails.
-- Copy, move, rename and delete with undo and redo, including a grace period for permanent deletes.
-- Search by name, by content, with filters, and across every fixed disk.
-- A preview pane for pictures, text and PDF documents, with page navigation and search inside the file.
-- Archives (zip, tar, 7z, rar) that open like folders, with passwords where the archive asks for one; zip archives can be changed in place.
-- Folders on other computers over SFTP, signed in to by the system's own `ssh`.
-- OneDrive opened as a place through Microsoft's service, on Windows and on Linux, without a sync program.
-- Every setting in one plain-text file, and an optional self-contained mode that keeps everything in one folder.
-
 ## Platform support
 
 | Platform | Status |
@@ -49,6 +118,8 @@ Main capabilities:
 The interface is in English. No graphics card is needed: a computer without one, or without a working graphics driver, draws the window on the processor (see [Graphics](#graphics)).
 
 ## Getting started
+
+There are no downloads yet: Blitz is built from source, which takes a few minutes and one command.
 
 ### Requirements
 
@@ -239,6 +310,10 @@ These are the defaults. All but the clipboard keys can be changed in the setting
 
 Ctrl+, or the gear button opens the settings screen: theme, accent colour, row height, interface size, date format, file icons, start folder, folder sizes, hidden files, recycle-bin confirmation, how long a permanent delete stays undoable, verification after copy, the saved search index, the one-window behaviour, the sidebar, and the keyboard shortcuts. Changes apply immediately.
 
+<p align="center">
+  <img src="docs/screenshots/settings.png" width="760" alt="The settings screen">
+</p>
+
 All settings are stored in one plain-text file, which can also be edited by hand. Use "Reload from file" in the settings screen, or restart, to apply manual edits.
 
 | System | Settings file |
@@ -246,7 +321,8 @@ All settings are stored in one plain-text file, which can also be edited by hand
 | Windows | `%APPDATA%\blitz\settings.conf` |
 | Linux | `~/.config/blitz/settings.conf` |
 
-Example:
+<details>
+<summary>An example settings file</summary>
 
 ```
 theme = dark
@@ -274,6 +350,8 @@ sidebar_remove = C:\Users\me\Music
 # only shortcuts that differ from the defaults are written
 key.new_tab = Ctrl+T, Ctrl+Shift+U
 ```
+
+</details>
 
 Window geometry and the undo history are kept separately in `app.ron`, under `%APPDATA%\blitz\data` on Windows and `~/.local/share/blitz` on Linux. The saved search index is `index.bin`, under `%LOCALAPPDATA%\blitz` on Windows and `~/.cache/blitz` on Linux. Nothing is written into the program file.
 
@@ -343,6 +421,9 @@ Blitz does not change which program opens folders; `packaging/windows/install.ps
 
 ## Project layout
 
+<details>
+<summary>Where things are in the source tree</summary>
+
 | Path | Contents |
 | --- | --- |
 | `src/main.rs` | Entry point, command line, scripted self-test options |
@@ -363,13 +444,29 @@ Blitz does not change which program opens folders; `packaging/windows/install.ps
 | `packaging/` | Installers, the portable folder script and the application icon |
 | `tools/xfake` | Test helper that performs a real mouse drag between two X11 windows |
 
+</details>
+
 ## Testing
 
 ```
 cargo test --release
 ```
 
-The tests cover sorting, matching, search filters, path handling, the settings file, keyboard shortcuts, the undo history file, batch-rename patterns, archives (zip, tar, 7z and rar, including names that try to escape the target folder, passwords, and changing a zip in place), listings inside archives, the whole-computer index and its saved file, folder sizes, file types, programs and theme icons of a Linux desktop, text detection and text search for previews, reading the pages and text of a PDF, thumbnail decoding, the copy / move / delete engine (clashes, replace and merge, verification, the holding area, undo and redo), recycle-and-restore, the data handed to other applications during a drag, and the SFTP client against a small server that runs inside the tests (addresses, copies in both directions and within a server, short answers, names that try to leave the target folder, a lost connection, a cancelled copy), and the sync status of cloud folders against stand-ins for the Dropbox, Nextcloud and MEGA programs (the three ways of asking, names that try to slip a second request in, a program that stops answering, a folder no program syncs), the order in which the ways of drawing the window are tried, and OneDrive against a stand-in for Microsoft's service that is strict about its published rules (signing in through the browser with a one-time secret, listings that come in pages, sending in pieces of the required size, fetching through an address that must not be shown the sign-in, a download that breaks off, a piece that is refused, a busy service, a sign-in that has lapsed, names that are taken, an upload that is given up).
+<details>
+<summary>What the tests cover</summary>
+
+- Sorting, matching, search filters, path handling, the settings file, keyboard shortcuts, the undo history file and batch-rename patterns.
+- Archives (zip, tar, 7z and rar), including names that try to escape the target folder, passwords, and changing a zip in place; listings inside archives.
+- The whole-computer index and its saved file, and folder sizes.
+- File types, programs and theme icons of a Linux desktop.
+- Text detection and text search for previews, reading the pages and text of a PDF, and thumbnail decoding.
+- The copy / move / delete engine (clashes, replace and merge, verification, the holding area, undo and redo), recycle-and-restore, and the data handed to other applications during a drag.
+- The SFTP client against a small server that runs inside the tests: addresses, copies in both directions and within a server, short answers, names that try to leave the target folder, a lost connection, a cancelled copy.
+- The sync status of cloud folders against stand-ins for the Dropbox, Nextcloud and MEGA programs: the three ways of asking, names that try to slip a second request in, a program that stops answering, a folder no program syncs.
+- The order in which the ways of drawing the window are tried.
+- OneDrive against a stand-in for Microsoft's service that is strict about its published rules: signing in through the browser with a one-time secret, listings that come in pages, sending in pieces of the required size, fetching through an address that must not be shown the sign-in, a download that breaks off, a piece that is refused, a busy service, a sign-in that has lapsed, names that are taken, an upload that is given up.
+
+</details>
 
 For looking at OneDrive in the window without an account, the environment variable `BLITZ_ONEDRIVE_STAND_IN` names such a stand-in on this computer (`http://127.0.0.1:PORT`). Only an address of this computer is accepted, and with one set no saved sign-in is read or written.
 
