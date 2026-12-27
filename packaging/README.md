@@ -13,6 +13,9 @@ Blitz is one program file with no data files, so installing it means copying tha
 | `windows/make-icon.py` | Draws `blitz.ico` again after a change to the drawing (needs Python with Pillow) |
 | `portable/assemble.ps1` | Puts together a folder to carry around: both programs, the installers and a README (section 5) |
 | `portable/README.txt`, `portable/install.cmd` | What that folder gets: its README, and a double-click starter for `install.ps1` |
+| `release/release.ps1` | Builds, tests and packages both programs, and can publish them as a release on GitHub (section 6) |
+| `release/build-linux.sh`, `release/package.py` | The parts of it: the Linux build, and the script that puts one package together with the licences of the libraries |
+| `release/README-windows.txt`, `release/README-linux.txt` | The README each download gets |
 
 ## 1. Build the program
 
@@ -214,3 +217,49 @@ Settings and data already in the folder are never overwritten; an empty `setting
 A file copied through Windows loses its "executable" mark, so on Linux the first step is `chmod +x linux/blitz`. The Linux program needs the C library of the system it was built on, or a newer one: built on Ubuntu 24.04 it needs glibc 2.39.
 
 There is no macOS program: Blitz has not been ported to it.
+
+## 6. A release
+
+`release/release.ps1` makes the downloads of a version: it builds and tests Blitz on Windows, does the same for Linux inside WSL, and puts a package together for each.
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\release\release.ps1
+```
+
+The result lies in `target\packages`:
+
+| File | What it holds |
+| --- | --- |
+| `blitz-<version>-windows-x64.zip` | `blitz.exe`, `install.cmd` with `install.ps1` and `uninstall.ps1`, a README and the licences |
+| `blitz-<version>-linux-x64.tar.gz` | `blitz`, `install.sh` and `uninstall.sh`, the menu entry and the icon, a README and the licences |
+| `SHA256SUMS.txt` | The checksums of both packages |
+
+Each package carries `LICENSE.txt` and `THIRD-PARTY-LICENSES.txt`. The second is written by `release/package.py` from what `cargo metadata` says is built into the program on that system: every library with its licence, and each licence text once. A library that ships no text gets the standard text of its licence, and the script says so in its output if it ever meets one it has no text for.
+
+Nothing leaves the computer unless `-Publish` is given. To publish a version:
+
+1. Raise `version` in `Cargo.toml`, build once so that `Cargo.lock` follows, commit and push.
+2. Write the text of the release in a Markdown file (optional).
+3. Run the script with `-Publish`:
+
+```powershell
+powershell -ExecutionPolicy Bypass -File packaging\release\release.ps1 -Publish -Notes notes.md
+```
+
+Before the long part it checks that everything is committed and pushed and that the tag `v<version>` does not exist yet, and stops with a plain message otherwise. Then it creates the tag on that commit and the release, and uploads the three files.
+
+| Option | Effect |
+| --- | --- |
+| `-Publish` | Create the tag and the release on GitHub. Needs `gh`, signed in. |
+| `-Notes <file>` | The text of the release. Without it GitHub writes the notes from the commits since the last release. |
+| `-Draft` | With `-Publish`: create the release as a draft, to look at it before it is public. |
+| `-SkipLinux` | Make the Windows package only. |
+| `-SkipTests` | Do not run the tests before packaging. |
+| `-Distro <name>` | The WSL distribution to build the Linux program in. Default: the default one. |
+
+It needs `cargo` and `python` on Windows, and a WSL distribution with `cargo` and `python3`. On a Linux computer, `sh packaging/release/build-linux.sh` makes the Linux package alone.
+
+Two things to know about the result:
+
+- The Linux program needs the C library (glibc) of the system it was built on, or a newer one. The script reads the version from the program and writes it into the README of the package; building in an older distribution makes a program that runs in more places.
+- The programs are not signed. Windows shows "Windows protected your PC" on the first start of a downloaded `blitz.exe`; the README of the package says how to go on.

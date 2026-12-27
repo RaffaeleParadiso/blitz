@@ -456,7 +456,7 @@ Blitz does not change which program opens folders; `packaging/windows/install.ps
 | `src/settings.rs`, `src/keys.rs` | Settings file and keyboard shortcuts |
 | `src/platform.rs`, `src/xdg.rs`, `src/xdnd.rs`, `src/instance.rs` | System integration, the Linux desktop's file types, icons and programs, X11 drag and drop, single-window behaviour |
 | `src/icons.rs`, `src/fonts.rs` | Vector icons and fonts |
-| `packaging/` | Installers, the portable folder script and the application icon |
+| `packaging/` | Installers, the portable folder script, the release script and the application icon |
 | `tools/xfake` | Test helper that performs a real mouse drag between two X11 windows |
 
 </details>
